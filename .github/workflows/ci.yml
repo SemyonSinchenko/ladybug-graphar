@@ -10,19 +10,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: true
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build ccache libssl-dev
+          sudo apt-get install -y ninja-build ccache libssl-dev ca-certificates lsb-release wget
+          # Apache Arrow C++ (Parquet, Dataset, Acero) from the Apache Arrow APT repository.
+          distro=$(lsb_release --id --short | tr 'A-Z' 'a-z')
+          codename=$(lsb_release --codename --short)
+          wget -q "https://packages.apache.org/artifactory/arrow/${distro}/apache-arrow-apt-source-latest-${codename}.deb"
+          sudo apt-get install -y "./apache-arrow-apt-source-latest-${codename}.deb"
+          sudo apt-get update
+          sudo apt-get install -y libarrow-dev libparquet-dev libarrow-dataset-dev libarrow-acero-dev
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2
         with:
-          key: extension-template-${{ runner.os }}-${{ github.ref }}
+          key: graphar-extension-${{ runner.os }}-${{ github.ref }}
           max-size: 2G
           restore-keys: |
-            extension-template-${{ runner.os }}-refs/heads/main
-            extension-template-${{ runner.os }}-
+            graphar-extension-${{ runner.os }}-refs/heads/main
+            graphar-extension-${{ runner.os }}-
+      - name: Download test data (LDBC SNB SF0.1, graphar-testing ldbc_sample)
+        run: scripts/download-test-data.sh
       - name: Build and test
         run: make test
       - name: Show ccache stats
@@ -30,5 +39,5 @@ jobs:
       - name: Upload extension artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libhello.lbug_extension-linux
-          path: build/libhello.lbug_extension
+          name: libgraphar.lbug_extension-linux
+          path: build/libgraphar.lbug_extension

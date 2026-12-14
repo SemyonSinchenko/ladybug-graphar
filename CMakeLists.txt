@@ -13,7 +13,7 @@
 #    already-configured Ladybug build is reused and nothing is added twice.
 cmake_minimum_required(VERSION 3.15)
 
-project(ladybug_extension_template VERSION 0.1.0 LANGUAGES CXX)
+project(ladybug_graphar VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
@@ -33,9 +33,12 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
             "Run 'git submodule update --init ladybug' in this directory, "
             "or pass -DLADYBUG_SOURCE_DIR=<path-to-a-ladybug-checkout>.")
     endif()
-    # Keep the engine build minimal: the shell and language bindings are
-    # not needed to build or test a loadable extension.
-    set(BUILD_SHELL FALSE CACHE BOOL "" FORCE)
+    # Keep the engine build minimal: language bindings are not needed to
+    # build or test a loadable extension. The shell is built by default so
+    # the extension can be tried interactively against the exact engine
+    # version it was compiled for (pass -DLBUG_GRAPHAR_BUILD_SHELL=OFF to skip).
+    option(LBUG_GRAPHAR_BUILD_SHELL "Build the Ladybug shell (lbug)" ON)
+    set(BUILD_SHELL ${LBUG_GRAPHAR_BUILD_SHELL} CACHE BOOL "" FORCE)
     set(BUILD_SINGLE_FILE_HEADER FALSE CACHE BOOL "" FORCE)
     set(BUILD_TESTS FALSE CACHE BOOL "" FORCE)
     set(BUILD_EXAMPLES FALSE CACHE BOOL "" FORCE)
@@ -49,50 +52,102 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# The extension itself: a shared library named libhello.lbug_extension,
+# Apache Arrow (system packages, e.g. libarrow-dev/libparquet-dev/
+# libarrow-dataset-dev/libarrow-acero-dev on Ubuntu) and Apache GraphAr C++
+# (built from the incubator-graphar submodule).
+# ---------------------------------------------------------------------------
+find_package(Arrow REQUIRED)
+find_package(Parquet REQUIRED)
+find_package(ArrowDataset REQUIRED)
+find_package(ArrowAcero REQUIRED)
+find_package(ArrowCompute QUIET) # split out of libarrow since Arrow 21
+message(STATUS "GraphAr extension: using Arrow ${Arrow_VERSION}")
+
+set(GRAPHAR_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/incubator-graphar"
+    CACHE PATH "Path to an apache/incubator-graphar checkout")
+if(NOT EXISTS "${GRAPHAR_SOURCE_DIR}/cpp/src/graphar/graph_info.h")
+    message(FATAL_ERROR
+        "GraphAr sources not found at '${GRAPHAR_SOURCE_DIR}'.\n"
+        "Run 'git submodule update --init incubator-graphar' in this directory, "
+        "or pass -DGRAPHAR_SOURCE_DIR=<path-to-an-incubator-graphar-checkout>.")
+endif()
+include(cmake/graphar.cmake)
+
+# ---------------------------------------------------------------------------
+# The extension itself: a shared library named libgraphar.lbug_extension,
 # loaded at runtime with LOAD EXTENSION '<path>'.
 # On Linux/macOS it intentionally does not link liblbug: its Ladybug
 # symbols are resolved from the host process that loads it (the same
 # convention the official extensions in LadybugDB/extensions follow).
-# On Windows there is no dynamic lookup, so link the static library.
+# GraphAr is linked statically and Arrow dynamically; everything except the
+# `init`/`name` entry points is hidden so neither can clash with symbols of
+# the host process or of other extensions.
 # ---------------------------------------------------------------------------
-add_library(hello_extension SHARED
-    src/hello_extension.cpp
-    src/hello_function.cpp
+add_library(graphar_extension SHARED
+    src/graphar_extension.cpp
+    src/graphar_utils.cpp
+    src/graphar_node_table.cpp
+    src/graphar_rel_table.cpp
+    src/graphar_attach.cpp
+    src/graphar_export.cpp
 )
-target_include_directories(hello_extension PRIVATE
+target_include_directories(graphar_extension PRIVATE
     src/include
     "${LBUG_TEMPLATE_LADYBUG_SOURCE_DIR}/src/include"
     "${LBUG_TEMPLATE_LADYBUG_BINARY_DIR}/src/include"
 )
-set_target_properties(hello_extension PROPERTIES
-    OUTPUT_NAME hello
+# Ladybug headers used by the columnar table bases reach into its vendored
+# third-party headers (parquet reader, thrift, ...); reuse the include
+# directories Ladybug's own build declares for them.
+get_directory_property(LBUG_INCLUDE_DIRS
+    DIRECTORY "${LBUG_TEMPLATE_LADYBUG_SOURCE_DIR}" INCLUDE_DIRECTORIES)
+target_include_directories(graphar_extension SYSTEM PRIVATE ${LBUG_INCLUDE_DIRS})
+target_link_libraries(graphar_extension PRIVATE graphar_static)
+set_target_properties(graphar_extension PROPERTIES
+    OUTPUT_NAME graphar
     PREFIX "lib"
     SUFFIX ".lbug_extension"
-    CXX_VISIBILITY_PRESET default
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
 if(APPLE)
-    set_target_properties(hello_extension PROPERTIES
-        LINK_FLAGS "-undefined dynamic_lookup")
+    set_target_properties(graphar_extension PROPERTIES
+        LINK_FLAGS "-undefined dynamic_lookup -exported_symbols_list ${CMAKE_CURRENT_SOURCE_DIR}/src/graphar_symbols.exp")
+elseif(UNIX)
+    target_link_options(graphar_extension PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/graphar_symbols.map"
+        "LINKER:--exclude-libs,ALL")
 endif()
 if(WIN32)
-    target_link_libraries(hello_extension PRIVATE lbug)
+    target_link_libraries(graphar_extension PRIVATE lbug)
 endif()
 if(SINGLE_THREADED)
-    target_compile_definitions(hello_extension PRIVATE __SINGLE_THREADED__)
+    target_compile_definitions(graphar_extension PRIVATE __SINGLE_THREADED__)
 endif()
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    target_compile_definitions(hello_extension PRIVATE __64BIT__)
+    target_compile_definitions(graphar_extension PRIVATE __64BIT__)
 endif()
 
 # ---------------------------------------------------------------------------
-# Smoke test: loads the extension into a fresh in-memory database and
-# calls the example function. Run with `make test` or `ctest`.
+# Tests: `graphar_extension_test` loads the extension into fresh databases,
+# exports a native graph to GraphAr, attaches it back and queries it. With a
+# downloaded LDBC SNB SF0.1 (see README.md) it also round-trips the full LDBC
+# graph and checks the Interactive Short/Complex queries of Ladybug's test
+# suite against their expected results. Run with `make test` or `ctest`.
 # ---------------------------------------------------------------------------
 enable_testing()
-add_executable(hello_extension_test test/hello_test.cpp)
-target_link_libraries(hello_extension_test PRIVATE lbug_shared)
-add_dependencies(hello_extension_test hello_extension)
-add_test(NAME hello_extension_test
-    COMMAND hello_extension_test $<TARGET_FILE:hello_extension>)
-set_tests_properties(hello_extension_test PROPERTIES TIMEOUT 120)
+add_executable(graphar_extension_test test/graphar_test.cpp)
+target_link_libraries(graphar_extension_test PRIVATE lbug_shared)
+add_dependencies(graphar_extension_test graphar_extension)
+set(GRAPHAR_LDBC_DATA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/data/ldbc-sf01"
+    CACHE PATH "LDBC SNB SF0.1 CSV directory (Ladybug dataset layout)")
+set(GRAPHAR_TESTING_DATA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/data/graphar-testing"
+    CACHE PATH "Checkout of apache/incubator-graphar-testing (ldbc_sample/parquet is used)")
+add_test(NAME graphar_extension_test
+    COMMAND graphar_extension_test
+        --extension $<TARGET_FILE:graphar_extension>
+        --work-dir ${CMAKE_BINARY_DIR}/graphar_test_work
+        --ldbc-data ${GRAPHAR_LDBC_DATA_DIR}
+        --ldbc-queries ${LBUG_TEMPLATE_LADYBUG_SOURCE_DIR}/test/test_files/ldbc/ldbc_interactive
+        --graphar-testing ${GRAPHAR_TESTING_DATA_DIR})
+set_tests_properties(graphar_extension_test PROPERTIES TIMEOUT 1800)
