@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache libssl-dev
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2
+        with:
+          key: extension-template-${{ runner.os }}-${{ github.ref }}
+          max-size: 2G
+          restore-keys: |
+            extension-template-${{ runner.os }}-refs/heads/main
+            extension-template-${{ runner.os }}-
+      - name: Build and test
+        run: make test
+      - name: Show ccache stats
+        run: ccache -s
+      - name: Upload extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libhello.lbug_extension-linux
+          path: build/libhello.lbug_extension
