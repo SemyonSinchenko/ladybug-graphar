@@ -16,6 +16,7 @@
 #include "graphar/graph_info.h"
 #include "graphar/reader_util.h"
 #include "graphar/types.h"
+#include "graphar/util.h"
 
 using namespace lbug::common;
 
@@ -192,15 +193,7 @@ void GraphArUtils::copyToVector(const std::shared_ptr<arrow::Array>& array, int6
 
 std::shared_ptr<arrow::Array> GraphArUtils::combine(
     const std::shared_ptr<arrow::ChunkedArray>& column) {
-    if (column->num_chunks() == 1) {
-        return column->chunk(0);
-    }
-    auto result = column->num_chunks() == 0 ? arrow::MakeEmptyArray(column->type()) :
-                                              arrow::Concatenate(column->chunks());
-    if (!result.ok()) {
-        throw RuntimeException("Cannot combine arrow chunks: " + result.status().ToString());
-    }
-    return *result;
+    return unwrap(graphar::util::CombineChunkedArray(column), "combining arrow chunks");
 }
 
 std::shared_ptr<arrow::DataType> GraphArUtils::toArrowType(const LogicalType& type) {

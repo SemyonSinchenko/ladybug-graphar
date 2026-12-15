@@ -71,7 +71,22 @@ if(NOT EXISTS "${GRAPHAR_SOURCE_DIR}/cpp/src/graphar/graph_info.h")
         "Run 'git submodule update --init incubator-graphar' in this directory, "
         "or pass -DGRAPHAR_SOURCE_DIR=<path-to-an-incubator-graphar-checkout>.")
 endif()
-include(cmake/graphar.cmake)
+# GraphAr is embedded with add_subdirectory(): as a subproject it leaves the
+# build type, -Werror, ASan and install rules to the parent project, and its
+# `graphar` target carries its usage requirements (headers, C++ standard,
+# Arrow). It is built as a static, position-independent library and linked
+# into the extension's shared object. CMP0077 lets the plain variables below
+# override GraphAr's option() defaults without touching the cache, so an
+# in-tree Ladybug build keeps its own BUILD_TESTS/BUILD_EXAMPLES settings.
+set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+set(GRAPHAR_BUILD_STATIC ON)
+set(BUILD_TESTS OFF)
+set(BUILD_EXAMPLES OFF)
+set(BUILD_BENCHMARKS OFF)
+add_subdirectory("${GRAPHAR_SOURCE_DIR}/cpp" "${CMAKE_BINARY_DIR}/graphar" EXCLUDE_FROM_ALL)
+unset(BUILD_TESTS)
+unset(BUILD_EXAMPLES)
+unset(BUILD_BENCHMARKS)
 
 # ---------------------------------------------------------------------------
 # The extension itself: a shared library named libgraphar.lbug_extension,
@@ -102,7 +117,11 @@ target_include_directories(graphar_extension PRIVATE
 get_directory_property(LBUG_INCLUDE_DIRS
     DIRECTORY "${LBUG_TEMPLATE_LADYBUG_SOURCE_DIR}" INCLUDE_DIRECTORIES)
 target_include_directories(graphar_extension SYSTEM PRIVATE ${LBUG_INCLUDE_DIRS})
-target_link_libraries(graphar_extension PRIVATE graphar_static)
+target_link_libraries(graphar_extension PRIVATE graphar)
+# Arrow compute kernels (Cast, ...) live in libarrow_compute since Arrow 21.
+if(TARGET ArrowCompute::arrow_compute_shared)
+    target_link_libraries(graphar_extension PRIVATE ArrowCompute::arrow_compute_shared)
+endif()
 set_target_properties(graphar_extension PROPERTIES
     OUTPUT_NAME graphar
     PREFIX "lib"

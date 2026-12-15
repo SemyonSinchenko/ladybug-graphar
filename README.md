@@ -186,9 +186,9 @@ statements.
 ## GraphAr C++
 
 Bugs found in GraphAr C++ while building this extension are listed in
-[GRAPHAR_PATCHES.md](GRAPHAR_PATCHES.md). Two are fixed in the submodule:
-the Arrow 21–23 build failure, and the `.yaml`/`.yml` file names written by
-`GraphInfo::Save`.
+[GRAPHAR_PATCHES.md](GRAPHAR_PATCHES.md), together with the ones already fixed
+upstream. The submodule is used unmodified and embedded with
+`add_subdirectory()`.
 
 ## Layout
 
@@ -199,7 +199,6 @@ the Arrow 21–23 build failure, and the `.yaml`/`.yml` file names written by
 | `src/graphar_attach.cpp` | `graphar_attach` |
 | `src/graphar_export.cpp` | `graphar_export`, `graphar_export_finalize`, `COPY ... TO '*.gar'` |
 | `src/graphar_utils.cpp` | graph loading, type mapping, Arrow → Ladybug vectors |
-| `cmake/graphar.cmake` | builds GraphAr C++ from the submodule |
 | `test/graphar_test.cpp` | tests |
 | `examples/` | LDBC demo script and queries |
 
