@@ -8,8 +8,9 @@ graph looks like on disk. It is the baseline for the <a href="v2-layout.html">v2
 <strong>This site in one paragraph.</strong> v2 adds <em>snapshots</em> and <em>atomic commits</em> to GraphAr,
 in the spirit of Apache Iceberg / Delta Lake for tables. Several engines can then read <em>and write</em> one
 graph dataset. Pages 1–2 compare the file layouts, page 3 explains the idea, page 4 is the spec draft, page 5
-shows a working proof of concept (DuckDB writes, Ladybug reads and updates the same graph), and page 6
-collects everything else.
+shows a working proof of concept (DuckDB writes, Ladybug reads and updates the same graph), page 6
+collects everything else, page 7 shows how a compacted v2 dataset stays readable by v1 readers, and page 8 lists
+the open questions about compaction.
 </div>
 
 <h2 id="info-files">Information files: who points to what</h2>

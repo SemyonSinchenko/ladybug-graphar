@@ -32,6 +32,9 @@ PAGES = [
      ROOT / "incubator-graphar/docs/specification/v2-transactions.md"),
     ("poc.html", "5 · POC how-to", "The POC: build, run, inspect", "md", ROOT / "poc/README.md"),
     ("other.html", "6 · Other topics", "Changes, compatibility, what is left", "html", SITE / "pages/other.html"),
+    ("v1-compat.html", "7 · v1 compatibility", "v1 compatibility: a v1 view of a compacted v2 snapshot", "html",
+     SITE / "pages/v1-compat.html"),
+    ("compaction.html", "8 · Compaction", "Compaction: open questions", "html", SITE / "pages/compaction.html"),
 ]
 
 TEMPLATE = """<!doctype html>

@@ -1,0 +1,175 @@
+<p class="lead">
+Claim: <strong>a fully compacted v2 snapshot can always be described by plain v1 metadata</strong>. Publishing
+that description (the <em>archive</em>, or v1 view) keeps every existing GraphAr reader working on a v2 dataset
+(C++, Java, Spark, PySpark, duckdb-graphar's v1 functions) without them knowing that v2 exists. This page
+explains what "fully compacted" has to mean, how the v1 view is generated, and what is still open.
+</p>
+
+<div class="callout warn">
+<strong>Status.</strong> Designed in the spec (<a href="spec.html#archives-v1-view">Archives</a>), <em>not implemented in the POC</em>:
+there, <code>&lt;name&gt;.graph.yml</code> stays the snapshot-0 graph. Adoption in the other direction
+(v1 → v2, <code>graphar-v2 init</code>) works.
+</div>
+
+<h2 id="what-v1-needs">What a v1 reader assumes</h2>
+<p>A v1 reader computes every path and trusts a few structural rules. Each of them has to hold in the v1 view:</p>
+<table>
+<tr><th>v1 assumption</th><th>v2 can break it with…</th><th>Fixed by</th></tr>
+<tr><td>a chunk's path is <code>prefix + group + "chunk&lt;k&gt;"</code></td><td>unique file names (<code>chunk3.c8a7…</code>)</td><td>publishing: link or copy under v1 names</td></tr>
+<tr><td>every group file of every chunk exists</td><td>"missing group file = all nulls" (metadata-only <em>add property</em>)</td><td>publishing: write null-filled files</td></tr>
+<tr><td>all rows of a vertex chunk are live; id = row number</td><td>vertex deletion vectors</td><td>a <a href="#vertex-dvs">vertex rewrite</a> (renumbering), see below</td></tr>
+<tr><td>a part is one sorted run with one offset file</td><td>several levels per part</td><td>compaction</td></tr>
+<tr><td>all rows of an edge chunk are live</td><td>edge-level deletion vectors</td><td>compaction</td></tr>
+<tr><td>an offset file has <code>width(p) + 1</code> values</td><td>short offsets of levels written before vertex appends</td><td>compaction (must also rewrite single-level parts whose offsets are short)</td></tr>
+<tr><td>edge chunk <code>j</code> holds rows <code>[j·cs, (j+1)·cs)</code> of the part</td><td>—</td><td>v2 levels already obey this; compaction must keep it</td></tr>
+<tr><td><code>vertex_count</code>, <code>edge_count&lt;p&gt;</code> files exist (also for empty parts)</td><td>counts live in snapshots and manifests</td><td>publishing: write count files and empty offsets</td></tr>
+</table>
+<p>
+So "fully compacted" means: <strong>no edge DVs, exactly one level per part, full-width offsets, and no vertex
+DVs</strong>. The first three are what edge compaction produces (with one fix to the POC compactor, which skips
+single-level parts with short offsets). The last one is the hard part.
+</p>
+
+<h2 id="publish">Generating the v1 view</h2>
+<p>
+Publishing is an ordinary v2 commit with <code>operation: archive</code> on top of a fully compacted snapshot.
+It writes v1 metadata and gives the data files their v1 names, then swaps the v1 entry point.
+</p>
+<ol class="steps">
+<li><strong>Check.</strong> Snapshot <code>S</code> is fully compacted. Otherwise, compact first or skip the types that are not (they keep their previous archive, see step 2).</li>
+<li><strong>Pick the types to republish</strong>: those changed since the previous archive. Unchanged types keep pointing to the files of the archive that last published them, so they cost nothing.</li>
+<li><strong>Name the files.</strong> For each republished type, create a fresh archive directory <code>_v1/s&lt;S&gt;/</code> and give every file its v1 name there: a <em>hard link</em> on POSIX file systems (no data copied), a server-side copy on object stores. Missing groups are materialized as null files.</li>
+<li><strong>Write v1 metadata</strong> into the same directory: <code>&lt;type&gt;.vertex.yml</code> / <code>.edge.yml</code> with <code>prefix: _v1/s&lt;S&gt;/vertex/&lt;type&gt;/</code>, plus <code>vertex_count</code>, <code>edge_count&lt;p&gt;</code> and empty offset files for empty parts.</li>
+<li><strong>Commit</strong> snapshot <code>S+1</code> (<code>archive: true</code>), recording which files belong to the archive, so expiry keeps them.</li>
+<li><strong>Swap the head:</strong> write a new <code>&lt;name&gt;.graph.yml</code> that lists the current yml of every type and atomically <code>rename()</code> it over the old one. A reader that already opened the old head keeps reading the old archive, whose files are still retained.</li>
+</ol>
+
+<h3 id="layout">Layout of the v1 view</h3>
+<div class="legend"><span class="m">v1 metadata</span><span class="f">hard links to v2 data files</span><span class="n">count / offset files</span><span class="x">v2 only</span></div>
+<div class="tree"><span class="d">social/</span>
+├── <span class="m">social.graph.yml</span>                         <span class="c"># v1 head; replaced atomically on each publication</span>
+├── <span class="d">_v1/</span>
+│   ├── <span class="d">s4/</span>                                  <span class="c"># published at snapshot 4; City has not changed since</span>
+│   │   ├── <span class="m">City.vertex.yml</span>                  <span class="c"># prefix: _v1/s4/vertex/City/</span>
+│   │   └── <span class="d">vertex/City/</span>
+│   │       ├── <span class="n">vertex_count</span>
+│   │       └── <span class="f">name_population/chunk0</span>       <span class="c"># ⇐ vertex/City/name_population/chunk0.7e7c…</span>
+│   └── <span class="d">s12/</span>                                 <span class="c"># published at snapshot 12: Person and knows changed</span>
+│       ├── <span class="m">Person.vertex.yml</span>                <span class="c"># prefix: _v1/s12/vertex/Person/</span>
+│       ├── <span class="m">Person_knows_Person.edge.yml</span>     <span class="c"># prefix: _v1/s12/edge/Person_knows_Person/</span>
+│       ├── <span class="d">vertex/Person/</span>
+│       │   ├── <span class="n">vertex_count</span>
+│       │   └── <span class="d">id_name_age_born/</span>
+│       │       ├── <span class="f">chunk0</span>                    <span class="c"># ⇐ vertex/Person/id_name_age_born/chunk0.3091…</span>
+│       │       └── <span class="f">chunk1</span> …
+│       └── <span class="d">edge/Person_knows_Person/ordered_by_source/</span>
+│           ├── <span class="n">vertex_count</span>, <span class="n">edge_count0</span> … <span class="n">edge_count3</span>
+│           ├── <span class="d">adj_list/part3/</span><span class="f">chunk0</span>, <span class="f">chunk1</span>  <span class="c"># ⇐ adj_list/part3/L…/chunk&lt;j&gt;.&lt;uid&gt; (the compacted level)</span>
+│           ├── <span class="d">since/part3/</span><span class="f">chunk0</span>, <span class="f">chunk1</span>
+│           └── <span class="d">offset/</span><span class="n">chunk3</span>                <span class="c"># ⇐ offset/chunk3.&lt;uid&gt; (full width)</span>
+├── <span class="d">vertex/</span>, <span class="d">edge/</span>                          <span class="c"># v2 data files (unique names), the link targets</span>
+└── <span class="x">_graphar/</span> …</div>
+<p>The head written for that archive:</p>
+<pre><code>name: social
+prefix: ./
+version: gar/v1
+vertices:
+  - _v1/s12/Person.vertex.yml
+  - _v1/s4/City.vertex.yml          # unchanged type: older archive, no work
+edges:
+  - _v1/s12/Person_knows_Person.edge.yml
+  - _v1/s9/Person_livesIn_City.edge.yml
+extra_info:
+  - key: gar_v2_snapshot            # which v2 snapshot this v1 view shows
+    value: "12"</code></pre>
+<p>
+Because the graph prefix is the dataset root and every type prefix is root-relative, an unchanged type can keep
+its old archive directory without any <code>..</code> in a prefix. This answers the "path composition" problem
+of the spec at <em>type</em> granularity. Inside a republished type, unchanged groups are hard-linked again (cheap
+on POSIX, a copy on object stores).
+</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 960 230" role="img" aria-label="hard links from v2 files to v1 names">
+  <defs><marker id="a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+  <text x="20" y="22" font-weight="600">v2 files (unique names, immutable)</text>
+  <text x="560" y="22" font-weight="600">v1 view of snapshot 12 (v1 names)</text>
+  <g font-size="12.5">
+    <rect x="20" y="35" width="380" height="30" rx="5" class="box data"/><text x="32" y="55">vertex/Person/id_name_age_born/chunk0.3091…</text>
+    <rect x="20" y="75" width="380" height="30" rx="5" class="box data"/><text x="32" y="95">…/adj_list/part3/L8a1f…/chunk0.4c2e…</text>
+    <rect x="20" y="115" width="380" height="30" rx="5" class="box count"/><text x="32" y="135">…/offset/chunk3.9d07…</text>
+    <rect x="20" y="165" width="380" height="30" rx="5" class="box dv"/><text x="32" y="185">…/_dv/part3-L0.7829…   (not linked: compacted away)</text>
+    <rect x="560" y="35" width="380" height="30" rx="5" class="box data"/><text x="572" y="55">_v1/s12/vertex/Person/id_name_age_born/chunk0</text>
+    <rect x="560" y="75" width="380" height="30" rx="5" class="box data"/><text x="572" y="95">_v1/s12/edge/…/adj_list/part3/chunk0</text>
+    <rect x="560" y="115" width="380" height="30" rx="5" class="box count"/><text x="572" y="135">_v1/s12/edge/…/offset/chunk3</text>
+    <rect x="560" y="165" width="380" height="30" rx="5" class="box meta"/><text x="572" y="185">vertex_count, edge_count&lt;p&gt;, *.yml   (new, small)</text>
+  </g>
+  <path d="M400,50 L558,50" class="arrow" marker-end="url(#a7)"/>
+  <path d="M400,90 L558,90" class="arrow" marker-end="url(#a7)"/>
+  <path d="M400,130 L558,130" class="arrow" marker-end="url(#a7)"/>
+  <text x="440" y="43" font-size="11" class="muted">hard link</text>
+  <text x="20" y="220" font-size="12" class="muted">Same inode, two names: the v1 view costs metadata only on POSIX file systems.</text>
+</svg>
+</figure>
+
+<h2 id="vertex-dvs">The hard part: deleted vertices</h2>
+<p>
+In v1 a vertex id <em>is</em> its row number, and every row is live. v2 deletes vertices with deletion vectors
+precisely so that ids never shift. A snapshot with vertex DVs therefore has no exact v1 equivalent. Options:
+</p>
+<div class="cols">
+<div class="card"><h4>A · Vertex rewrite (renumbering)</h4>
+A dedicated operation drops deleted rows from a vertex type, producing an old→new id map, and rewrites the
+<code>src</code>/<code>dst</code> columns, parts and offsets of <em>every</em> edge type that references the type.
+Exact v1 view. Expensive, conflicts with every concurrent writer of those types, and changes ids seen by engines
+(time-travel joins on <code>_graphArVertexIndex</code> across the rewrite break, unless the map is kept).</div>
+<div class="card"><h4>B · Archive lags behind</h4>
+Publish only types without vertex DVs; types with DVs keep their last clean archive. Cheap and safe, but v1
+readers may see a stale version of some types, while edge types that reference them are newer.
+<strong>Inconsistent across types</strong>, so only acceptable per whole graph: publish only when <em>no</em> type has DVs.</div>
+<div class="card"><h4>C · Expose tombstones</h4>
+Keep deleted rows in the v1 view with null properties and remove all their edges. v1 readers see "ghost"
+vertices with null properties. Exact ids, no rewrite, but semantically wrong for counts and scans.</div>
+</div>
+<p>
+<strong>Proposal:</strong> B as the default (the archive is published only from snapshots without vertex DVs),
+plus A as an explicit, rare maintenance operation (spec <a href="spec.html#open-questions">open question 2</a>) that
+records the id map as a Parquet file, so engines and time travel can translate ids across the rewrite.
+Datasets that never delete vertices, which is common for append-mostly ETL, always qualify.
+</p>
+
+<h2 id="cost">Cost</h2>
+<table>
+<tr><th>Step</th><th>POSIX file system</th><th>Object store</th></tr>
+<tr><td>names for data files</td><td>hard links, O(number of files)</td><td>server-side copy of changed types, O(bytes)</td></tr>
+<tr><td>null files for metadata-only groups</td><td colspan="2">O(rows of the type) once, then reused</td></tr>
+<tr><td>yml + count files</td><td colspan="2">O(types + parts), small</td></tr>
+<tr><td>head swap</td><td>atomic <code>rename()</code></td><td>overwrite of one small object (atomic per object)</td></tr>
+<tr><td>vertex rewrite (option A)</td><td colspan="2">O(vertex type + all edge types referencing it); rare, explicit</td></tr>
+</table>
+
+<h2 id="rules">Rules for readers and writers</h2>
+<ul>
+<li><strong>v1 readers</strong> need no change. They read a consistent, possibly older, version of the graph.</li>
+<li><strong>v1 writers must not write into a v2 dataset.</strong> They would overwrite archive files that snapshots reference. A v1 writer can detect a v2 dataset by the <code>_graphar/</code> directory or the <code>gar_v2_snapshot</code> key in <code>extra_info</code>; refusing such datasets could be a small patch to each writer.</li>
+<li><strong>Expiry</strong> never deletes files of the current archive, and keeps the previous archive for a grace period, for v1 readers that opened the old head.</li>
+<li><strong>Concurrent publishers</strong> are serialized by the snapshot commit. The head swap only moves forward: a publisher writes the head only if its <code>gar_v2_snapshot</code> is newer than the one in the current head (a small race window remains on file systems without conditional rename; see open questions).</li>
+</ul>
+
+<h2 id="poc">What implementing it in the POC takes</h2>
+<ol>
+<li>Compaction: also rewrite single-level parts whose offsets are shorter than the chunk width, and write
+offsets for empty parts.</li>
+<li><code>Dataset::PublishArchive()</code> in libgraphar plus <code>graphar-v2 archive &lt;dir&gt;</code>: the six steps above, with hard links.</li>
+<li>A test: publish, then read the dataset with the unchanged v1 C++ API (and the existing ladybug-graphar
+<code>graphar_attach</code>) and compare with the v2 read of the same snapshot.</li>
+</ol>
+
+<h2 id="open">Open questions</h2>
+<ol>
+<li>Do all v1 implementations (C++, Java, Spark, PySpark) resolve type yml paths relative to the graph yml and data
+prefixes relative to the graph prefix the same way, so that <code>_v1/s&lt;N&gt;/…</code> works everywhere?</li>
+<li>Vertex DVs: is "publish only without vertex DVs" acceptable as the default, and is a renumbering rewrite needed in the first version?</li>
+<li>Should publication be automatic after compaction (for example in <code>CHECKPOINT</code>), or an explicit operation?</li>
+<li>On object stores the head swap is an unconditional overwrite. Is "newest snapshot wins, checked before writing" enough, or should the head be written only by the snapshot committer?</li>
+</ol>

@@ -154,7 +154,7 @@ only where deltas exist, and compaction brings parts back to that state.
 <div class="card"><h4>v1 readers</h4>
 <code>&lt;name&gt;.graph.yml</code> stays a valid v1 graph: the latest <em>archive</em>, i.e. a snapshot without DVs and
 with one level per part, published under v1 file names. v1 readers never open <code>_graphar/</code> and
-never see half a commit. (In the POC the archive is not refreshed yet; see <a href="other.html#left">page 6</a>.)</div>
+never see half a commit. (In the POC the archive is not refreshed yet.) Details: <a href="v1-compat.html">page 7</a>.</div>
 <div class="card"><h4>Existing v1 datasets</h4>
 <code>graphar-v2 init &lt;graph.yml&gt;</code> adopts a v1 dataset as snapshot 0 <em>without copying data</em>:
 the manifests simply list the existing v1 files. The POC adopts an LDBC SF0.1 export in about 30 ms.</div>

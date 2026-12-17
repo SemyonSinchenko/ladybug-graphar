@@ -1,0 +1,129 @@
+<p class="lead">
+v2 makes writes cheap by deferring work: edge inserts add levels, deletes add deletion vectors. Compaction
+pays that debt back. The <a href="spec.html#compaction">spec</a> defines <em>what</em> a compaction is (an ordinary commit that rewrites the levels
+of a part into one level). This page collects the questions about <em>when, how much, by whom</em>, with the
+options and a proposed answer for each. They are meant for discussion.
+</p>
+
+<h2 id="poc">What the POC does today</h2>
+<ul>
+<li>Triggered by Ladybug <code>CHECKPOINT</code>, DuckDB <code>graphar_v2_compact(dir)</code> or <code>graphar-v2 compact dir</code>.</li>
+<li>One commit (<code>operation: compact</code>) that rewrites <em>every</em> (edge type, adj list, part) with more than one level or with a DV.</li>
+<li>Reads the live rows of all levels, sorts by (aligned endpoint, other endpoint), splits into edge chunks of
+exactly <code>chunk_size</code> rows, writes full-width offsets, and drops parts that became empty.</li>
+<li>Vertices are not compacted: vertex DVs stay (ids are stable by design).</li>
+<li>Old files stay on disk (no expiry), so time travel to pre-compaction snapshots keeps working.</li>
+</ul>
+<p>Measured in the demo: part 3 of <code>knows</code> went from 2 levels + a 69-row DV (1397 + 3 rows) to one level of 1331 rows; both engines agree on the counts before and after.</p>
+
+<h2 id="when">1 · When to compact?</h2>
+<table>
+<tr><th>Option</th><th>Pros</th><th>Cons</th></tr>
+<tr><td>explicit only (<code>CHECKPOINT</code>, CLI, SQL function)</td><td>predictable; what the POC does</td><td>levels pile up if nobody runs it</td></tr>
+<tr><td>policy-based, checked after each commit (e.g. &gt; N levels in a part, DV ratio &gt; x %, &gt; M small files)</td><td>reads stay fast automatically</td><td>the writer that crosses the threshold pays the latency</td></tr>
+<tr><td>background service / scheduled job</td><td>no latency for writers</td><td>an extra component to operate; must handle conflicts</td></tr>
+</table>
+<p><strong>Proposal:</strong> the spec defines the <em>metrics</em> (levels per part, DV ratio, small-file count, all computable from the manifest alone) and a recommended default policy; engines decide whether to run it inline, in <code>CHECKPOINT</code>, or as a job. libgraphar would offer <code>Compact(policy)</code>.</p>
+
+<h2 id="granularity">2 · How much per commit?</h2>
+<p>
+The POC compacts the whole graph in one commit. That maximizes the chance of a conflict with a concurrent writer
+(any change to an edge type during compaction aborts it) and makes a failed attempt expensive.
+</p>
+<p><strong>Proposal:</strong> one commit per (edge type, adj list) or per batch of parts, chosen by the policy. Compaction
+never changes the multiset of edges, so adj lists can be compacted independently (the spec already allows this).</p>
+
+<h2 id="conflicts">3 · Who wins against a concurrent writer?</h2>
+<p>
+A compaction replaces levels. A concurrent commit that <em>adds</em> a level to the same part is harmless: on retry,
+the compactor keeps the new level next to its output. A concurrent <em>delete</em> that writes a DV for a level the
+compactor is removing is a real conflict: its row positions refer to a level that no longer exists.
+</p>
+<table>
+<tr><th>Option</th><th>Effect</th></tr>
+<tr><td>the compactor loses (aborts and retries later)</td><td>user writes never fail because of maintenance; compaction may starve on hot parts</td></tr>
+<tr><td>the user writer loses</td><td>simple, but user-visible failures caused by background work</td></tr>
+<tr><td>rebase the DV onto the compacted level (map old positions to new ones)</td><td>nobody loses; needs a position map from compaction (one int64 per row), more complex</td></tr>
+</table>
+<p><strong>Proposal:</strong> the compactor loses (as in Iceberg and Delta Lake rewrite operations), with small units (question 2) to keep the window short. Position remapping can come later if starvation is observed.</p>
+
+<h2 id="levels">4 · Full or partial merges (LSM policy)?</h2>
+<p>
+Merging everything into one level rewrites the big base level every time a few edges arrive (write
+amplification). LSM trees, including LSMGraph's multi-level CSR, distinguish:
+</p>
+<ul>
+<li><strong>minor compaction</strong>: merge the small delta levels of a part into one delta level, leave the base level untouched;</li>
+<li><strong>major compaction</strong>: merge everything, apply all DVs, produce a v1-like part.</li>
+</ul>
+<p><strong>Proposal:</strong> support both in the spec (they differ only in which levels are inputs). Minor by policy, major on demand and before <a href="v1-compat.html">publishing a v1 view</a>.</p>
+
+<h2 id="order">5 · Sort order of the output</h2>
+<p>
+v1 requires edges ordered by the aligned endpoint only; the order of neighbors is unspecified. The POC
+compactor also sorts by the other endpoint.
+</p>
+<p><strong>Proposal:</strong> major compaction sorts by (aligned, other). It costs little more than the required sort, enables
+binary search within a neighbor list and merge joins, and makes compaction output deterministic (useful for
+tests and for comparing engines). Readers must still not rely on it, because uncompacted levels are not sorted that way.</p>
+
+<h2 id="vertices">6 · Do vertices need compaction?</h2>
+<ul>
+<li>Vertex updates are copy-on-write: a chunk is always one file per group, so there is nothing to merge.</li>
+<li>Vertex <strong>DVs</strong> can only be removed by renumbering ids, which rewrites every edge type that references the
+type. See <a href="v1-compat.html#vertex-dvs">v1 compatibility · deleted vertices</a>.</li>
+<li>If <em>vertex levels</em> are introduced for cheap small inserts (spec open question 6), they would need a vertex compaction too.</li>
+</ul>
+<p><strong>Proposal:</strong> no vertex compaction in the first version. Renumbering is a separate, explicit "rewrite" operation, not part of routine compaction.</p>
+
+<h2 id="offsets">7 · Short offsets and empty parts</h2>
+<p>
+A level written before vertices were appended has an offset file shorter than the chunk width (allowed by the
+spec). The POC compactor only touches parts with several levels or a DV, so such a single-level part stays short.
+Parts that become empty after applying DVs end up with no level at all.
+</p>
+<p><strong>Proposal:</strong> major compaction also rewrites single-level parts with short offsets (only the offset file
+needs rewriting, not the data), and "fully compacted" is defined as "v1-expressible": one level per part, full-width offsets, no DVs.</p>
+
+<h2 id="garbage">8 · Garbage and expiry</h2>
+<p>
+Every compaction makes its input files garbage, but only once no retained snapshot references them. Without
+expiry, every rewritten version of every part stays on disk forever.
+</p>
+<p><strong>Proposal:</strong> compaction and expiry stay separate operations (as in Iceberg: <code>rewrite_data_files</code> and
+<code>expire_snapshots</code>), but the default policy runs expiry after compaction with a retention window
+(for example: keep 24 hours or the last 10 snapshots, and always the current v1 archive).</p>
+
+<h2 id="where">9 · Where does it run?</h2>
+<table>
+<tr><th>Place</th><th>Notes</th></tr>
+<tr><td>inside an engine (Ladybug <code>CHECKPOINT</code>, a DuckDB function)</td><td>zero setup; competes with queries for memory and CPU; the POC reads a whole part into memory</td></tr>
+<tr><td>a standalone tool (<code>graphar-v2 compact</code>)</td><td>cron-friendly; any engine benefits</td></tr>
+<tr><td>a distributed job (e.g. Spark)</td><td>for large graphs; out of scope for now</td></tr>
+</table>
+<p><strong>Proposal:</strong> all three must be valid because compaction is just a commit through the same protocol. libgraphar's
+implementation streams one part at a time so that memory is bounded by the largest part.</p>
+
+<h2 id="cross-type">10 · Compaction and DETACH DELETE across types</h2>
+<p>
+<code>DETACH DELETE</code> writes DVs in every edge type that touches the vertex type. Compacting those edge types
+independently is fine (each commit is consistent on its own), but a v1 view needs <em>all</em> of them compacted in
+the same snapshot.
+</p>
+<p><strong>Proposal:</strong> the archive publisher (not the compactor) checks the "fully compacted" condition for the whole
+graph and triggers the missing major compactions first.</p>
+
+<h2 id="summary">Summary of proposals</h2>
+<table>
+<tr><th>#</th><th>Question</th><th>Proposed answer</th></tr>
+<tr><td>1</td><td>when</td><td>spec defines metrics + default policy; engines choose inline / CHECKPOINT / job</td></tr>
+<tr><td>2</td><td>unit</td><td>per (edge type, adj list) or batch of parts, not the whole graph</td></tr>
+<tr><td>3</td><td>conflicts</td><td>the compactor loses and retries</td></tr>
+<tr><td>4</td><td>merge policy</td><td>minor (deltas only) + major (everything)</td></tr>
+<tr><td>5</td><td>order</td><td>major output sorted by (aligned, other); readers must not rely on it</td></tr>
+<tr><td>6</td><td>vertices</td><td>no routine vertex compaction; renumbering is a separate rewrite</td></tr>
+<tr><td>7</td><td>offsets</td><td>major compaction also fixes short offsets; "fully compacted" = v1-expressible</td></tr>
+<tr><td>8</td><td>garbage</td><td>separate expiry, run after compaction by default policy</td></tr>
+<tr><td>9</td><td>where</td><td>anywhere; streaming, one part at a time</td></tr>
+<tr><td>10</td><td>across types</td><td>the archive publisher enforces graph-wide full compaction</td></tr>
+</table>
