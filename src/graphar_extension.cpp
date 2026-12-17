@@ -57,6 +57,9 @@ void GraphArExtension::load(main::ClientContext* context) {
     hooks.supportsMixedColumnarScan = true;
     storage::ColumnarTableHookRegistry::registerHooks(GraphArConstants::FORMAT_NAME,
         std::move(hooks));
+
+    // GraphAr v2 (snapshots, read-write): ATTACH '<dir>' AS g (DBTYPE graphar).
+    registerGraphArV2Storage(context);
 }
 
 } // namespace graphar_extension

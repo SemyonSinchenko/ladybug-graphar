@@ -4,3 +4,6 @@
 [submodule "incubator-graphar"]
 	path = incubator-graphar
 	url = https://github.com/apache/incubator-graphar.git
+[submodule "duckdb-graphar"]
+	path = duckdb-graphar
+	url = git@github.com:SemyonSinchenko/duckdb-graphar.git

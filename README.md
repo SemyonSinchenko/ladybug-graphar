@@ -20,6 +20,13 @@ into Ladybug's extension storage hooks, the same mechanism the official `lance`
 extension uses. This is a proof of concept: local filesystem, parquet, and
 ordered (CSR/CSC) adjacency lists only.
 
+## GraphAr v2 POC (transactional, read-write)
+
+[poc/README.md](poc/README.md): one GraphAr v2 dataset (snapshots, deletion vectors,
+copy-on-write) written by DuckDB and read/updated by Ladybug through
+`ATTACH '<dir>' AS g (DBTYPE graphar)`. Build with `poc/build.sh`, run `poc/demo.sh`,
+or use `poc/Dockerfile`.
+
 ## Usage
 
 ```cypher

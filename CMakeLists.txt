@@ -44,6 +44,25 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(BUILD_EXAMPLES FALSE CACHE BOOL "" FORCE)
     set(BUILD_BENCHMARK FALSE CACHE BOOL "" FORCE)
     add_subdirectory("${LADYBUG_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/ladybug")
+    # The GraphAr v2 read-write storage (src/graphar_v2_storage.cpp) implements physical
+    # operators and catalog hooks with Ladybug internals that are not all LBUG_API. Release
+    # builds of Ladybug hide non-API symbols; export everything so the extension can resolve
+    # them from the host process (POC shortcut).
+    function(lbug_graphar_export_all dir)
+        get_property(_targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_t IN LISTS _targets)
+            get_target_property(_type ${_t} TYPE)
+            if(NOT _type STREQUAL "INTERFACE_LIBRARY" AND NOT _type STREQUAL "UTILITY")
+                set_target_properties(${_t} PROPERTIES CXX_VISIBILITY_PRESET default
+                    C_VISIBILITY_PRESET default VISIBILITY_INLINES_HIDDEN OFF)
+            endif()
+        endforeach()
+        get_property(_subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+        foreach(_d IN LISTS _subdirs)
+            lbug_graphar_export_all("${_d}")
+        endforeach()
+    endfunction()
+    lbug_graphar_export_all("${LADYBUG_SOURCE_DIR}")
     set(LBUG_TEMPLATE_LADYBUG_SOURCE_DIR "${LADYBUG_SOURCE_DIR}")
     set(LBUG_TEMPLATE_LADYBUG_BINARY_DIR "${CMAKE_BINARY_DIR}/ladybug")
 else()
@@ -88,6 +107,17 @@ unset(BUILD_TESTS)
 unset(BUILD_EXAMPLES)
 unset(BUILD_BENCHMARKS)
 
+# GraphAr v2 POC tools (incubator-graphar/cpp/tools): the graphar-v2 CLI and a
+# smoke test of the v2 library.
+foreach(_tool graphar-v2 graphar_v2_smoke)
+    string(REPLACE "-" "_" _src "${_tool}")
+    add_executable(${_tool} "${GRAPHAR_SOURCE_DIR}/cpp/tools/${_src}.cc")
+    target_link_libraries(${_tool} PRIVATE graphar)
+    if(TARGET ArrowCompute::arrow_compute_shared)
+        target_link_libraries(${_tool} PRIVATE ArrowCompute::arrow_compute_shared)
+    endif()
+endforeach()
+
 # ---------------------------------------------------------------------------
 # The extension itself: a shared library named libgraphar.lbug_extension,
 # loaded at runtime with LOAD EXTENSION '<path>'.
@@ -105,6 +135,7 @@ add_library(graphar_extension SHARED
     src/graphar_rel_table.cpp
     src/graphar_attach.cpp
     src/graphar_export.cpp
+    src/graphar_v2_storage.cpp
 )
 target_include_directories(graphar_extension PRIVATE
     src/include
