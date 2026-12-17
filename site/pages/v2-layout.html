@@ -1,0 +1,251 @@
+<p class="lead">
+v2 keeps every v1 concept (chunks, property groups, parts, CSR/CSC offsets, the YAML schema files) and adds
+one directory, <code>_graphar/</code>, which says <em>which</em> files form the graph at each point in time.
+Everything on this page comes from a real dataset produced by the <a href="poc.html">POC demo</a>: DuckDB
+ingested it, then Ladybug updated and deleted, then compacted.
+</p>
+
+<h2 id="what-changes">Four changes to the layout</h2>
+<div class="cols">
+<div class="card"><h4>1 · A log of snapshots</h4>
+<code>_graphar/snapshots/&lt;n&gt;.yml</code>: one immutable file per commit. Snapshot <code>n</code> is the full
+state of the graph after commit <code>n</code>. Creating file <code>n+1</code> <em>is</em> the commit.</div>
+<div class="card"><h4>2 · Manifests instead of computed paths</h4>
+Each snapshot points to one Parquet <em>manifest</em> per type, which lists that type's files. Paths are no
+longer computed from prefixes, so a chunk can have many versions side by side.</div>
+<div class="card"><h4>3 · Immutable, uniquely named files</h4>
+<code>chunk3.c8a7b38571c01547</code>: the v1 name plus a random suffix. Nothing is overwritten. An update writes
+a new version of the chunk (copy-on-write); an edge insert writes a new <em>level</em>.</div>
+<div class="card"><h4>4 · Deletion vectors</h4>
+A delete does not rewrite data. It writes a small Parquet file with the deleted row positions of one vertex
+chunk or one edge level. Vertex ids therefore never shift.</div>
+</div>
+
+<h2 id="tree">A v2 dataset on disk</h2>
+<div class="legend"><span class="x">new in v2</span><span class="m">metadata (YAML)</span><span class="f">data (Parquet)</span><span class="n">offsets</span><span class="v">deletion vectors</span></div>
+<div class="tree"><span class="d">social/</span>
+├── <span class="m">social.graph.yml</span>                       <span class="c"># v1 entry point = the latest "archive" (v1 view)</span>
+├── <span class="x">_graphar/</span>                              <span class="c"># v1 readers never look here</span>
+│   ├── <span class="x">HEAD</span>                               <span class="c"># "9": a hint, not the source of truth</span>
+│   ├── <span class="x">snapshots/</span>
+│   │   ├── <span class="m">00000000000000000000.yml</span>       <span class="c"># create</span>
+│   │   ├── <span class="m">00000000000000000001.yml</span>       <span class="c"># append Person      (DuckDB)</span>
+│   │   ├── …
+│   │   ├── <span class="m">00000000000000000005.yml</span>       <span class="c"># SET p.name         (Ladybug)</span>
+│   │   ├── <span class="m">00000000000000000007.yml</span>       <span class="c"># DETACH DELETE      (Ladybug)</span>
+│   │   └── <span class="m">00000000000000000009.yml</span>       <span class="c"># compact            (Ladybug CHECKPOINT)</span>
+│   ├── <span class="x">manifests/</span>
+│   │   ├── <span class="f">3e9861cab2333620.parquet</span>       <span class="c"># Person files as of snapshots 7, 8, 9</span>
+│   │   ├── <span class="f">be5c089dfb0958f8.parquet</span>       <span class="c"># knows files as of snapshot 8</span>
+│   │   └── …
+│   └── <span class="x">schema/</span>
+│       └── <span class="d">abe843633e00ce21/</span>              <span class="c"># immutable copy of the v1 yml files; new copy on DDL</span>
+│           ├── <span class="m">social.graph.yml</span>
+│           ├── <span class="m">Person.vertex.yml</span>
+│           └── <span class="m">Person_knows_Person.edge.yml</span> …
+├── <span class="d">vertex/Person/</span>
+│   ├── <span class="d">id_name_age_born/</span>
+│   │   ├── <span class="f">chunk0.ea2ebbb190268cdd</span>        <span class="c"># chunk 0 as ingested (snapshots 1–4)</span>
+│   │   ├── <span class="f">chunk0.30919768080fb10c</span>        <span class="c"># chunk 0 after SET (copy-on-write, snapshot 5+)</span>
+│   │   ├── <span class="f">chunk3.6fc5480e73205445</span>        <span class="c"># three versions of chunk 3 …</span>
+│   │   ├── <span class="f">chunk3.c25e82c989529e9e</span>
+│   │   ├── <span class="f">chunk3.c8a7b38571c01547</span>        <span class="c"># … the last one has vertex 1000 appended</span>
+│   │   └── …
+│   └── <span class="x">_dv/</span>
+│       └── <span class="v">chunk3.dc3a714072593d32</span>        <span class="c"># rows 222–231 of chunk 3 are deleted (ids 990–999)</span>
+└── <span class="d">edge/Person_knows_Person/ordered_by_source/</span>
+    ├── <span class="d">adj_list/part3/</span>
+    │   ├── <span class="x">Lf1cb2f237b4b155e/</span>             <span class="c"># level written by DuckDB's COPY</span>
+    │   │   ├── <span class="f">chunk0.b276f1fe5f391c25</span>    <span class="c"># 1024 edges</span>
+    │   │   └── <span class="f">chunk1.93225833c04c40f9</span>    <span class="c"># 373 edges</span>
+    │   ├── <span class="x">L4626d36a011f5172/</span>             <span class="c"># level written by a Ladybug CREATE (3 edges)</span>
+    │   │   └── <span class="f">chunk0.61e870fcf0926483</span>
+    │   └── <span class="x">L…/</span>                            <span class="c"># level written by compaction (1331 edges)</span>
+    ├── <span class="d">since/part3/L…/chunk&lt;j&gt;.&lt;uid&gt;</span>       <span class="c"># edge properties: one directory per level, row-aligned</span>
+    ├── <span class="d">offset/</span>
+    │   ├── <span class="n">chunk3.94ec619f9ba828e0</span>        <span class="c"># offsets of level Lf1cb…</span>
+    │   └── <span class="n">chunk3.7fc5509ef711867f</span>        <span class="c"># offsets of level L4626…</span>
+    └── <span class="x">_dv/</span>
+        └── <span class="v">part3-L0.7829d8ef3e7528da</span>       <span class="c"># 69 deleted rows in level 0 of part 3</span></div>
+<p>
+Old files stay until an <em>expiry</em> job removes the ones that no retained snapshot references. That is
+what makes time travel and concurrent readers safe.
+</p>
+
+<h2 id="pointers">From HEAD to data files</h2>
+<figure class="diagram">
+<svg viewBox="0 0 980 300" role="img" aria-label="HEAD, snapshots, manifests and data files">
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+  </defs>
+  <rect x="10" y="225" width="80" height="40" rx="6" class="box new"/>
+  <text x="50" y="250" text-anchor="middle" font-weight="600">HEAD</text>
+
+  <rect x="140" y="40" width="200" height="60" rx="6" class="box meta"/>
+  <text x="240" y="64" text-anchor="middle" font-weight="600">snapshots/…07.yml</text>
+  <text x="240" y="84" text-anchor="middle" font-size="12" class="muted">DETACH DELETE · ladybug</text>
+  <rect x="140" y="190" width="200" height="60" rx="6" class="box meta"/>
+  <text x="240" y="214" text-anchor="middle" font-weight="600">snapshots/…08.yml</text>
+  <text x="240" y="234" text-anchor="middle" font-size="12" class="muted">DELETE edges · ladybug</text>
+  <path d="M90,245 L138,228" class="arrow" stroke-dasharray="4 3" marker-end="url(#a2)"/>
+  <text x="96" y="222" font-size="11" class="muted">hint</text>
+  <path d="M240,190 L240,102" class="arrow" stroke-dasharray="4 3" marker-end="url(#a2)"/>
+  <text x="248" y="150" font-size="11" class="muted">parent</text>
+
+  <g font-size="12.5">
+    <rect x="430" y="15" width="230" height="34" rx="5" class="box data"/><text x="442" y="37">City → 89eef2d4….parquet</text>
+    <rect x="430" y="65" width="230" height="34" rx="5" class="box data"/><text x="442" y="87">Person → 3e9861ca….parquet</text>
+    <rect x="430" y="115" width="230" height="34" rx="5" class="box data"/><text x="442" y="137">knows → b044c639….parquet</text>
+    <rect x="430" y="165" width="230" height="34" rx="5" class="box new"/><text x="442" y="187">knows → be5c089d….parquet</text>
+    <rect x="430" y="215" width="230" height="34" rx="5" class="box data"/><text x="442" y="237">livesIn → 0453a0f9….parquet</text>
+  </g>
+  <g class="arrow">
+    <path d="M340,60 C390,60 390,32 428,32" marker-end="url(#a2)"/>
+    <path d="M340,68 C390,68 390,82 428,82" marker-end="url(#a2)"/>
+    <path d="M340,76 C390,76 390,132 428,132" marker-end="url(#a2)"/>
+    <path d="M340,84 C390,84 390,232 428,232" marker-end="url(#a2)"/>
+    <path d="M340,205 C385,205 385,36 428,36" marker-end="url(#a2)"/>
+    <path d="M340,213 C385,213 385,86 428,86" marker-end="url(#a2)"/>
+    <path d="M340,229 C385,229 385,236 428,236" marker-end="url(#a2)"/>
+  </g>
+  <path d="M340,221 C385,221 385,182 428,182" class="arrow hot" marker-end="url(#a2)"/>
+
+  <rect x="720" y="55" width="250" height="78" rx="6" class="box data"/>
+  <text x="732" y="77" font-size="12.5">vertex/Person/id_name_age_born/</text>
+  <text x="744" y="95" font-size="12.5">chunk0.3091…  …  chunk3.c8a7…</text>
+  <text x="732" y="121" font-size="12.5">vertex/Person/_dv/chunk3.dc3a…</text>
+  <path d="M660,82 L718,90" class="arrow" marker-end="url(#a2)"/>
+  <rect x="720" y="160" width="250" height="78" rx="6" class="box data"/>
+  <text x="732" y="182" font-size="12.5">per adj list × part:</text>
+  <text x="744" y="200" font-size="12.5">levels (adj_list, since, offset)</text>
+  <text x="744" y="218" font-size="12.5">+ one DV per level</text>
+  <path d="M660,182 L718,195" class="arrow hot" marker-end="url(#a2)"/>
+</svg>
+<figcaption>
+Snapshot 8 only deleted <code>knows</code> edges, so it wrote one new manifest (red) and reused the
+<code>City</code>, <code>Person</code> and <code>livesIn</code> manifests of snapshot 7. A commit costs
+O(changed types), not O(graph).
+</figcaption>
+</figure>
+
+<h2 id="snapshot-file">A snapshot file</h2>
+<p><code>_graphar/snapshots/00000000000000000007.yml</code>, written by Ladybug for <code>MATCH (p:Person) WHERE p.id &gt;= 990 … DETACH DELETE p</code>:</p>
+<pre><code>format: gar/v2
+snapshot: 7
+parent: 6
+timestamp_ms: 1797498708313
+operation: delete
+writer: "ladybug"
+schema: _graphar/schema/abe843633e00ce21/social.graph.yml
+schema_changed: false
+archive: false
+changed_types:
+  - Person
+  - Person_knows_Person
+  - Person_livesIn_City
+vertex_types:
+  City:
+    manifest: _graphar/manifests/89eef2d46eaec3d5.parquet
+    vertex_count: 6
+    live_count: 6
+  Person:
+    manifest: _graphar/manifests/3e9861cab2333620.parquet
+    vertex_count: 1001          # ids 0..1000 were ever allocated
+    live_count: 991             # 10 are deleted
+edge_types:
+  Person_knows_Person:
+    manifest: _graphar/manifests/b044c639b52d126b.parquet
+    edge_count: 5879
+  Person_livesIn_City:
+    manifest: _graphar/manifests/0453a0f927a1b16a.parquet
+    edge_count: 991
+summary:
+  deleted_edges.Person_knows_Person: 117
+  deleted_edges.Person_livesIn_City: 10
+  deleted_vertices.Person: 10</code></pre>
+
+<h2 id="manifest">A type manifest</h2>
+<p>
+Manifests are Parquet, so every engine can read them with the reader it already has.
+<code>SELECT * FROM read_parquet('_graphar/manifests/3e9861cab2333620.parquet')</code> in DuckDB gives the Person
+files of snapshot 7:
+</p>
+<table class="grid-table">
+<tr><th>kind</th><th>adj_list</th><th>group</th><th>chunk</th><th>level</th><th>edge_chunk</th><th>row_count</th><th>file_size</th><th>path</th></tr>
+<tr><td>vertex_group</td><td>NULL</td><td>id_name_age_born/</td><td>0</td><td>NULL</td><td>NULL</td><td>256</td><td>11375</td><td>vertex/Person/id_name_age_born/chunk0.30919768080fb10c</td></tr>
+<tr><td>vertex_group</td><td>NULL</td><td>id_name_age_born/</td><td>1</td><td>NULL</td><td>NULL</td><td>256</td><td>11487</td><td>vertex/Person/id_name_age_born/chunk1.5e8e777a5ac79775</td></tr>
+<tr><td>vertex_group</td><td>NULL</td><td>id_name_age_born/</td><td>2</td><td>NULL</td><td>NULL</td><td>256</td><td>11428</td><td>vertex/Person/id_name_age_born/chunk2.a8814f27524be518</td></tr>
+<tr><td>vertex_group</td><td>NULL</td><td>id_name_age_born/</td><td>3</td><td>NULL</td><td>NULL</td><td>233</td><td>10623</td><td>vertex/Person/id_name_age_born/chunk3.c8a7b38571c01547</td></tr>
+<tr><td class="chg">vertex_dv</td><td>NULL</td><td>NULL</td><td>3</td><td>NULL</td><td>NULL</td><td>10</td><td>366</td><td>vertex/Person/_dv/chunk3.dc3a714072593d32</td></tr>
+</table>
+<p>And part 3 of the <code>ordered_by_source</code> list of <code>knows</code>, in snapshot 8 (two levels, one DV):</p>
+<table class="grid-table">
+<tr><th>kind</th><th>adj_list</th><th>group</th><th>chunk</th><th>level</th><th>edge_chunk</th><th>row_count</th><th>path</th></tr>
+<tr class="k0"><td>adj</td><td>ordered_by_source</td><td>NULL</td><td>3</td><td>0</td><td>0</td><td>1024</td><td>…/adj_list/part3/Lf1cb2f237b4b155e/chunk0.b276f1fe5f391c25</td></tr>
+<tr class="k0"><td>adj</td><td>ordered_by_source</td><td>NULL</td><td>3</td><td>0</td><td>1</td><td>373</td><td>…/adj_list/part3/Lf1cb2f237b4b155e/chunk1.93225833c04c40f9</td></tr>
+<tr class="k0"><td>edge_group</td><td>ordered_by_source</td><td>since/</td><td>3</td><td>0</td><td>0</td><td>1024</td><td>…/since/part3/Lf1cb2f237b4b155e/chunk0.479378d3b95dbc7f</td></tr>
+<tr class="k0"><td>edge_group</td><td>ordered_by_source</td><td>since/</td><td>3</td><td>0</td><td>1</td><td>373</td><td>…/since/part3/Lf1cb2f237b4b155e/chunk1.69e73dae3bc5cd31</td></tr>
+<tr class="k0"><td>offset</td><td>ordered_by_source</td><td>NULL</td><td>3</td><td>0</td><td>NULL</td><td>-1</td><td>…/offset/chunk3.94ec619f9ba828e0</td></tr>
+<tr class="k0"><td class="chg">edge_dv</td><td>ordered_by_source</td><td>NULL</td><td>3</td><td>0</td><td>NULL</td><td>69</td><td>…/_dv/part3-L0.7829d8ef3e7528da</td></tr>
+<tr class="k2"><td>adj</td><td>ordered_by_source</td><td>NULL</td><td>3</td><td>1</td><td>0</td><td>3</td><td>…/adj_list/part3/L4626d36a011f5172/chunk0.61e870fcf0926483</td></tr>
+<tr class="k2"><td>edge_group</td><td>ordered_by_source</td><td>since/</td><td>3</td><td>1</td><td>0</td><td>3</td><td>…/since/part3/L4626d36a011f5172/chunk0.de7616c2aa91f58f</td></tr>
+<tr class="k2"><td>offset</td><td>ordered_by_source</td><td>NULL</td><td>3</td><td>1</td><td>NULL</td><td>-1</td><td>…/offset/chunk3.7fc5509ef711867f</td></tr>
+</table>
+
+<h2 id="vertex-history">How a vertex chunk evolves</h2>
+<p>The data file of each <code>Person</code> chunk in five snapshots (file suffixes shortened). Grey means "same file as before".</p>
+<table class="grid-table">
+<tr><th></th><th>snap 1<br>COPY (DuckDB)</th><th>snap 5<br>SET name (Ladybug)</th><th>snap 6<br>CREATE id 5000</th><th>snap 7<br>DETACH DELETE 990–999</th><th>snap 9<br>compact</th></tr>
+<tr><th>chunk 0 (ids 0–255)</th><td>ea2e…</td><td class="chg">3091…</td><td class="same">3091…</td><td class="same">3091…</td><td class="same">3091…</td></tr>
+<tr><th>chunk 1</th><td>acd8…</td><td class="chg">5e8e…</td><td class="same">5e8e…</td><td class="same">5e8e…</td><td class="same">5e8e…</td></tr>
+<tr><th>chunk 2</th><td>5b7a…</td><td class="chg">a881…</td><td class="same">a881…</td><td class="same">a881…</td><td class="same">a881…</td></tr>
+<tr><th>chunk 3 (ids 768–1000)</th><td>6fc5… (232 rows)</td><td class="chg">c25e…</td><td class="chg">c8a7… (233 rows)</td><td class="same">c8a7…</td><td class="same">c8a7…</td></tr>
+<tr><th>chunk 3 DV</th><td>—</td><td>—</td><td>—</td><td class="chg">dc3a… (10 rows)</td><td class="same">dc3a…</td></tr>
+<tr><th>vertex_count / live</th><td>1000 / 1000</td><td>1000 / 1000</td><td>1001 / 1001</td><td>1001 / 991</td><td>1001 / 991</td></tr>
+</table>
+<ul>
+<li><strong>Update = copy-on-write.</strong> The <code>SET</code> touched persons in all four chunks, so all four were rewritten. Untouched chunks keep their files.</li>
+<li><strong>Insert = rewrite only the last, partial chunk</strong> (and add new chunks when it is full). The new vertex gets id 1000 = the old <code>vertex_count</code>.</li>
+<li><strong>Delete = deletion vector.</strong> The data file is unchanged, ids 990–999 just become invisible. Ids are never reused or renumbered.</li>
+</ul>
+
+<h2 id="edge-history">How an edge part evolves: levels</h2>
+<p>Part 3 of <code>knows / ordered_by_source</code> (edges whose source is in vertex chunk 3). Each bar is one level; red ticks are deleted rows.</p>
+<figure class="diagram">
+<svg viewBox="0 0 900 250" role="img" aria-label="LSM levels of one edge part over time">
+  <g font-size="13">
+    <text x="10" y="40">snap 3 · COPY (DuckDB)</text>
+    <rect x="270" y="24" width="419" height="24" class="lvl0"/><text x="700" y="41" class="muted">L0: 1397 edges</text>
+
+    <text x="10" y="90">snap 6 · CREATE (Ladybug)</text>
+    <rect x="270" y="74" width="419" height="24" class="lvl0"/>
+    <rect x="692" y="74" width="8" height="24" class="lvl1"/><text x="710" y="91" class="muted">+ L1: 3 edges</text>
+
+    <text x="10" y="140">snap 7 · DETACH DELETE</text>
+    <rect x="270" y="124" width="419" height="24" class="lvl0"/>
+    <g class="dvbar">
+      <rect x="300" y="124" width="2" height="24"/><rect x="331" y="124" width="2" height="24"/><rect x="352" y="124" width="2" height="24"/>
+      <rect x="380" y="124" width="2" height="24"/><rect x="402" y="124" width="2" height="24"/><rect x="430" y="124" width="2" height="24"/>
+      <rect x="455" y="124" width="2" height="24"/><rect x="478" y="124" width="2" height="24"/><rect x="505" y="124" width="2" height="24"/>
+      <rect x="533" y="124" width="2" height="24"/><rect x="560" y="124" width="2" height="24"/><rect x="590" y="124" width="2" height="24"/>
+      <rect x="611" y="124" width="2" height="24"/><rect x="640" y="124" width="2" height="24"/><rect x="662" y="124" width="2" height="24"/>
+      <rect x="675" y="124" width="14" height="24"/>
+    </g>
+    <rect x="692" y="124" width="8" height="24" class="lvl1"/><text x="710" y="141" class="muted">DV on L0: 69 rows</text>
+
+    <text x="10" y="190">snap 9 · CHECKPOINT (compact)</text>
+    <rect x="270" y="174" width="399" height="24" class="lvl2"/><text x="700" y="191" class="muted">L2: 1331 = 1397 + 3 − 69</text>
+  </g>
+  <text x="270" y="235" font-size="12" class="muted">Each level is a small v1 part on its own: adj_list + property chunks + offsets, sorted by source.</text>
+</svg>
+<figcaption>Inserting edges never rewrites existing files; it adds a level (an LSM-tree idea, as in LSMGraph). Reads merge the levels. Compaction folds levels and DVs back into one level, i.e. a part that looks like v1 again.</figcaption>
+</figure>
+
+<h2 id="v1-view">What a v1 reader sees</h2>
+<p>
+A v1 reader only opens <code>&lt;name&gt;.graph.yml</code> and the files it describes. In v2 that file is the
+<em>archive</em>: the latest snapshot that is expressible in v1 (no DVs, one level per part, v1 file names).
+v1 readers therefore keep working and see a consistent, possibly older, version of the graph. Files of the
+archive are never removed by expiry. <a href="how-it-works.html#v1-compat">More on page 3.</a>
+(The POC does not refresh the archive yet: there <code>social.graph.yml</code> is still the empty graph of snapshot 0.)
+</p>

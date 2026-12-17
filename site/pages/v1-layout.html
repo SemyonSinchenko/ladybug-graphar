@@ -1,0 +1,183 @@
+<p class="lead">
+GraphAr v1 is a file format for labeled property graphs (LPG): a few YAML files describe the schema, and
+columnar files (Parquet, ORC, CSV) hold vertices, edges and a CSR/CSC topology. This page shows what a v1
+graph looks like on disk. It is the baseline for the <a href="v2-layout.html">v2 proposal</a>.
+</p>
+
+<div class="callout">
+<strong>This site in one paragraph.</strong> v2 adds <em>snapshots</em> and <em>atomic commits</em> to GraphAr,
+in the spirit of Apache Iceberg / Delta Lake for tables. Several engines can then read <em>and write</em> one
+graph dataset. Pages 1–2 compare the file layouts, page 3 explains the idea, page 4 is the spec draft, page 5
+shows a working proof of concept (DuckDB writes, Ladybug reads and updates the same graph), and page 6
+collects everything else.
+</div>
+
+<h2 id="info-files">Information files: who points to what</h2>
+<p>
+A v1 graph is entered through <code>&lt;name&gt;.graph.yml</code>. It lists one
+<code>&lt;type&gt;.vertex.yml</code> per vertex type and one <code>&lt;src&gt;_&lt;edge&gt;_&lt;dst&gt;.edge.yml</code>
+per edge type. Each of those carries a <em>path prefix</em>. Data file paths are not listed anywhere: a reader
+<em>computes</em> them from the prefixes, the property group names and the chunk numbers.
+</p>
+<figure class="diagram">
+<svg viewBox="0 0 960 250" role="img" aria-label="v1 information file hierarchy">
+  <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+  <rect x="10" y="95" width="170" height="56" rx="6" class="box meta"/>
+  <text x="95" y="119" text-anchor="middle" font-weight="600">ldbc.graph.yml</text>
+  <text x="95" y="139" text-anchor="middle" font-size="12" class="muted">name, prefix, types</text>
+
+  <rect x="240" y="25" width="250" height="56" rx="6" class="box meta"/>
+  <text x="365" y="49" text-anchor="middle" font-weight="600">person.vertex.yml</text>
+  <text x="365" y="69" text-anchor="middle" font-size="12" class="muted">chunk_size, prefix, groups</text>
+  <rect x="240" y="165" width="250" height="56" rx="6" class="box meta"/>
+  <text x="365" y="189" text-anchor="middle" font-weight="600">person_knows_person.edge.yml</text>
+  <text x="365" y="209" text-anchor="middle" font-size="12" class="muted">adj lists, chunk sizes, groups</text>
+
+  <rect x="580" y="10" width="370" height="86" rx="6" class="box data"/>
+  <text x="595" y="32" font-size="13">vertex/person/vertex_count</text>
+  <text x="595" y="52" font-size="13">vertex/person/&lt;group&gt;/chunk&lt;k&gt;</text>
+  <text x="595" y="78" font-size="12" class="muted">k = vertex id / chunk_size</text>
+
+  <rect x="580" y="130" width="370" height="110" rx="6" class="box data"/>
+  <text x="595" y="152" font-size="13">edge/person_knows_person/&lt;adj&gt;/</text>
+  <text x="610" y="172" font-size="13">adj_list/part&lt;p&gt;/chunk&lt;j&gt;</text>
+  <text x="610" y="190" font-size="13">&lt;group&gt;/part&lt;p&gt;/chunk&lt;j&gt;</text>
+  <text x="610" y="208" font-size="13">offset/chunk&lt;p&gt;, edge_count&lt;p&gt;, vertex_count</text>
+  <text x="595" y="230" font-size="12" class="muted">p = vertex chunk of the aligned endpoint, j = edge chunk</text>
+
+  <path d="M180,113 C210,113 210,53 238,53" class="arrow" marker-end="url(#a1)"/>
+  <path d="M180,133 C210,133 210,193 238,193" class="arrow" marker-end="url(#a1)"/>
+  <path d="M490,53 L578,53" class="arrow" marker-end="url(#a1)"/>
+  <path d="M490,193 L578,185" class="arrow" marker-end="url(#a1)"/>
+  <text x="515" y="45" font-size="11" class="muted">prefix</text>
+  <text x="515" y="180" font-size="11" class="muted">prefix</text>
+</svg>
+<figcaption>Data file paths are computed: <code>graph prefix + type prefix + group prefix + chunk&lt;k&gt;</code>.
+There is exactly one valid path per chunk, so a file can only change by being overwritten in place.</figcaption>
+</figure>
+
+<h2 id="tree">A v1 graph on disk</h2>
+<p>An excerpt of an LDBC SNB graph written as GraphAr v1 (Parquet, CSR + CSC adjacency lists):</p>
+<div class="legend"><span class="m">metadata (YAML)</span><span class="f">data (Parquet)</span><span class="n">count / offset files</span></div>
+<div class="tree"><span class="d">ldbc/</span>
+├── <span class="m">ldbc.graph.yml</span>                        <span class="c"># entry point: lists every type's yml</span>
+├── <span class="m">Person.vertex.yml</span>
+├── <span class="m">Person_knows_Person.edge.yml</span>
+├── …
+├── <span class="d">vertex/Person/</span>
+│   ├── <span class="n">vertex_count</span>                      <span class="c"># one int64: number of Person vertices</span>
+│   └── <span class="d">id_firstName_lastName_gender/</span>      <span class="c"># one directory per property group</span>
+│       ├── <span class="f">chunk0</span>                        <span class="c"># vertices [0, cs)</span>
+│       ├── <span class="f">chunk1</span>                        <span class="c"># vertices [cs, 2·cs)</span>
+│       └── …
+└── <span class="d">edge/Person_knows_Person/</span>
+    ├── <span class="d">ordered_by_source/</span>                <span class="c"># CSR copy of the edges</span>
+    │   ├── <span class="n">vertex_count</span>
+    │   ├── <span class="n">edge_count0</span>                   <span class="c"># edges in part 0</span>
+    │   ├── <span class="d">adj_list/part0/</span>
+    │   │   ├── <span class="f">chunk0</span>                    <span class="c"># (_graphArSrcIndex, _graphArDstIndex), sorted by src</span>
+    │   │   └── <span class="f">chunk1</span>
+    │   ├── <span class="d">creationDate/part0/</span>           <span class="c"># edge property group, row-aligned with adj_list</span>
+    │   │   ├── <span class="f">chunk0</span>
+    │   │   └── <span class="f">chunk1</span>
+    │   └── <span class="d">offset/</span>
+    │       └── <span class="n">chunk0</span>                    <span class="c"># CSR offsets of part 0 (width + 1 values)</span>
+    └── <span class="d">ordered_by_dest/</span>                  <span class="c"># CSC copy: same edges, sorted by dst</span>
+        └── …</div>
+
+<h2 id="vertices">Vertices: chunks × property groups</h2>
+<p>
+Every vertex type is one logical table. Row number = <em>internal vertex id</em> (0, 1, 2, …). The table is cut
+horizontally into chunks of <code>chunk_size</code> rows and vertically into property groups. Every cell of that
+grid is one file. Example: 10 persons, <code>chunk_size: 4</code>, two groups.
+</p>
+<div class="cols">
+<table class="grid-table">
+  <tr><th>vertex id</th><th>id</th><th class="gsep">firstName</th><th>lastName</th></tr>
+  <tr class="k0"><td>0</td><td>933</td><td class="gsep">Mahinda</td><td>Perera</td></tr>
+  <tr class="k0"><td>1</td><td>1129</td><td class="gsep">Carmen</td><td>Lepland</td></tr>
+  <tr class="k0"><td>2</td><td>4194</td><td class="gsep">Hồ Chí</td><td>Do</td></tr>
+  <tr class="k0"><td>3</td><td>6597</td><td class="gsep">Ali</td><td>Achiou</td></tr>
+  <tr class="k1"><td>4</td><td>8333</td><td class="gsep">Chen</td><td>Wang</td></tr>
+  <tr class="k1"><td>5</td><td>8698</td><td class="gsep">Ana</td><td>Silva</td></tr>
+  <tr class="k1"><td>6</td><td>8853</td><td class="gsep">Jan</td><td>Novak</td></tr>
+  <tr class="k1"><td>7</td><td>9662</td><td class="gsep">Eli</td><td>Cohen</td></tr>
+  <tr class="k2"><td>8</td><td>10027</td><td class="gsep">Ivan</td><td>Petrov</td></tr>
+  <tr class="k2"><td>9</td><td>10664</td><td class="gsep">Mia</td><td>Berg</td></tr>
+</table>
+<div class="tree"><span class="d">vertex/person/</span>
+├── <span class="n">vertex_count</span>          <span class="c"># 10</span>
+├── <span class="d">id/</span>
+│   ├── <span class="f">chunk0</span>   <span class="c"># ids 0–3  (blue)</span>
+│   ├── <span class="f">chunk1</span>   <span class="c"># ids 4–7  (purple)</span>
+│   └── <span class="f">chunk2</span>   <span class="c"># ids 8–9  (green)</span>
+└── <span class="d">firstName_lastName/</span>
+    ├── <span class="f">chunk0</span>
+    ├── <span class="f">chunk1</span>
+    └── <span class="f">chunk2</span></div>
+</div>
+<p>
+The vertex id is never stored as a key that must be looked up. Vertex <code>i</code> lives in
+<code>chunk(i / chunk_size)</code> at row <code>i % chunk_size</code>, which gives O(1) random access. The files also
+carry an <code>_graphArVertexIndex</code> column, so Parquet statistics can prune by id.
+</p>
+
+<h2 id="edges">Edges: parts, edge chunks and CSR offsets</h2>
+<p>
+An edge type is one logical table of <code>(src, dst, properties…)</code>, stored once per declared
+<em>adjacency list</em>. For <code>ordered_by_source</code> (CSR), edges are sorted by source and split into
+<em>parts</em>: part <code>p</code> holds the edges whose source is in vertex chunk <code>p</code>. A part is cut
+into edge chunks of <code>chunk_size</code> rows. An offset file per part gives, for every source vertex of
+the chunk, where its edges start.
+</p>
+<div class="cols">
+<div>
+<table class="grid-table">
+  <tr><th>row</th><th>src</th><th>dst</th><th class="gsep">since</th></tr>
+  <tr class="k0"><td>0</td><td>0</td><td>4</td><td class="gsep">2021-03</td></tr>
+  <tr class="k0"><td>1</td><td>0</td><td>7</td><td class="gsep">2022-11</td></tr>
+  <tr class="k0"><td>2</td><td>1</td><td>2</td><td class="gsep">2020-01</td></tr>
+  <tr class="k1"><td>3</td><td>3</td><td>0</td><td class="gsep">2019-06</td></tr>
+  <tr class="k1"><td>4</td><td>3</td><td>9</td><td class="gsep">2023-02</td></tr>
+</table>
+<p style="font-size:0.85rem">Part 0 (sources 0–3), edge <code>chunk_size: 3</code> → two edge chunks (blue, purple).</p>
+</div>
+<div>
+<table class="grid-table">
+  <tr><th>vertex</th><td>0</td><td>1</td><td>2</td><td>3</td><td>end</td></tr>
+  <tr><th>offset</th><td>0</td><td>2</td><td>3</td><td>3</td><td>5</td></tr>
+</table>
+<p style="font-size:0.85rem">Edges of vertex <code>v</code> are rows <code>[offset[v], offset[v+1])</code>.
+Vertex 2 has none; vertex 3 has rows 3–4.</p>
+<div class="tree"><span class="d">edge/person_knows_person/ordered_by_source/</span>
+├── <span class="n">edge_count0</span>               <span class="c"># 5</span>
+├── <span class="d">adj_list/part0/</span><span class="f">chunk0</span>, <span class="f">chunk1</span>
+├── <span class="d">since/part0/</span><span class="f">chunk0</span>, <span class="f">chunk1</span>
+└── <span class="d">offset/</span><span class="n">chunk0</span>              <span class="c"># [0, 2, 3, 3, 5]</span></div>
+</div>
+</div>
+<p>
+<code>ordered_by_dest</code> (CSC) stores the same edges again, sorted and partitioned by destination, so
+incoming edges are as cheap as outgoing ones. <code>unordered_by_*</code> (COO) lists skip the sort and the offsets.
+</p>
+
+<h2 id="limits">What v1 cannot express</h2>
+<div class="cols">
+<div class="card"><h4>No safe in-place change</h4>
+Every chunk has exactly one path. Updating a property, deleting a vertex, or adding edges to a part means
+overwriting files that readers may be reading. A crash halfway leaves a mix of old and new chunks, offsets that
+do not match their adjacency lists, and counts that are wrong.</div>
+<div class="card"><h4>No concurrency</h4>
+There is no protocol for two writers. Nothing detects that two engines appended to the same part, or that one
+deleted a vertex that the other just connected an edge to.</div>
+<div class="card"><h4>No history</h4>
+A graph is only its latest state. There is no way to ask "what did the graph look like before the nightly
+load", or to roll a bad load back.</div>
+<div class="card"><h4>Deletes renumber everything</h4>
+Vertex ids are row positions. Removing a vertex shifts every later id, which forces a rewrite of the
+vertex type <em>and</em> of every edge type that references it.</div>
+</div>
+<p>
+In practice, v1 is a great <em>archive / exchange</em> format: one writer produces a graph, many readers consume
+it. <a href="v2-layout.html">v2</a> keeps that format and adds what is needed to <em>live</em> in it.
+</p>

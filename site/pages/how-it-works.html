@@ -1,0 +1,164 @@
+<p class="lead">
+v1 made GraphAr a good way to <em>exchange</em> a property graph. v2 tries to make it a place where a graph
+can <em>live</em>, shared by several engines, the way Apache Iceberg made Parquet files a place where tables live.
+</p>
+
+<h2 id="motivation">Motivation</h2>
+<h3>Graph ETL today</h3>
+<p>
+A typical pipeline loads raw data with a dataframe or SQL engine, builds vertices and edges, and exports them
+to GraphAr. A graph database then <em>imports</em> the GraphAr files into its own storage. From that point on,
+every fix, update or delete happens inside that database, and the GraphAr copy is stale. Running an analytics
+engine on fresh data means exporting again.
+</p>
+<p>
+Tables had the same problem before Iceberg, Delta Lake and Hudi. The answer was a <em>table format</em>: data
+stays in open files, a small metadata layer adds snapshots and atomic commits, and every engine reads and
+writes the same table in place. v2 asks for the same thing for labeled property graphs:
+</p>
+<div class="callout new">
+<strong>Ingest with DuckDB, query and update with a graph database, analyze with anything else: one copy of the
+graph, consistent snapshots, no import/export.</strong> The <a href="poc.html">POC</a> does exactly this with
+DuckDB and Ladybug.
+</div>
+
+<h3>Why not "vertices and edges as Iceberg tables"?</h3>
+<p>One can store each vertex type and edge type as an Iceberg table. What gets lost:</p>
+<ul>
+<li><strong>Dense ids and O(1) access.</strong> GraphAr's vertex id is a row position. Engines jump to
+<code>chunk(id / chunk_size)</code> without an index. Table formats have no stable row positions.</li>
+<li><strong>Topology.</strong> CSR/CSC offsets aligned with vertex chunks are what make neighbor lookups
+cheap. A table format does not know they exist, let alone keep them in sync with the adjacency lists.</li>
+<li><strong>Cross-type invariants.</strong> Deleting a vertex must delete its edges in every edge type and every
+adjacency list, in one commit. Table formats commit one table at a time.</li>
+</ul>
+<p>v2 borrows the <em>mechanisms</em> of table formats and applies them to GraphAr's graph-shaped layout.</p>
+
+<h3>Where the ideas come from</h3>
+<table>
+<tr><th>Idea</th><th>Source</th><th>In v2</th></tr>
+<tr><td>Immutable snapshots over copy-on-write chunks</td><td><a href="https://github.com/apache/incubator-graphar/issues/1019">GraphAr #1019</a></td><td>snapshot files, unique file names, CoW vertex chunks</td></tr>
+<tr><td>Commit = create metadata file <code>n+1</code> if absent</td><td>Iceberg file-system tables, Delta Lake log</td><td><code>_graphar/snapshots/&lt;n&gt;.yml</code> via <code>link()</code> / conditional put</td></tr>
+<tr><td>Manifests listing data files, shared between snapshots</td><td>Iceberg manifests</td><td>one Parquet manifest per type, reused when the type is unchanged</td></tr>
+<tr><td>Deletion vectors</td><td>Delta Lake, Iceberg v3</td><td>Parquet files of deleted row positions per vertex chunk / edge level</td></tr>
+<tr><td>Append-only levels + merge-on-read + compaction for topology</td><td><a href="https://arxiv.org/abs/2411.06392">LSMGraph</a> (LSM trees for graphs)</td><td>edge levels per (edge type, adj list, part), compaction</td></tr>
+</table>
+
+<h3>Iceberg ↔ GraphAr v2</h3>
+<table>
+<tr><th>Apache Iceberg</th><th>GraphAr v2</th></tr>
+<tr><td>table</td><td>graph dataset (all vertex and edge types together)</td></tr>
+<tr><td><code>metadata/v&lt;N&gt;.metadata.json</code></td><td><code>_graphar/snapshots/&lt;N&gt;.yml</code></td></tr>
+<tr><td><code>version-hint.text</code></td><td><code>_graphar/HEAD</code></td></tr>
+<tr><td>manifest list + manifests (Avro)</td><td>one manifest per type (Parquet)</td></tr>
+<tr><td>schema in metadata JSON</td><td>copy of the v1 YAML info files in <code>_graphar/schema/&lt;uid&gt;/</code></td></tr>
+<tr><td>partition</td><td>vertex chunk / edge part</td></tr>
+<tr><td>position delete file / deletion vector</td><td>vertex DV / edge-level DV</td></tr>
+<tr><td>rewrite data files (compaction)</td><td>compact levels of a part</td></tr>
+<tr><td>expire snapshots</td><td>expire snapshots (spec only)</td></tr>
+<tr><td>catalog commit (CAS)</td><td>pluggable commit interface; file-system variant first</td></tr>
+</table>
+
+<h2 id="write-path">The write path</h2>
+<ol class="steps">
+<li><strong>Begin.</strong> Pin the latest snapshot <code>n</code> as the base. Everything the transaction reads
+comes from <code>n</code> plus its own uncommitted files (snapshot isolation, read-your-writes).</li>
+<li><strong>Write data files.</strong> New vertex chunk versions, new edge levels, deletion vectors, all under
+fresh unique names. Readers cannot see them: no snapshot references them yet.</li>
+<li><strong>Write manifests</strong> for the types that changed, and a schema copy if the schema changed.</li>
+<li><strong>Commit:</strong> atomically create <code>_graphar/snapshots/&lt;n+1&gt;.yml</code>, failing if it exists.
+On a POSIX file system this is <code>link(tmp, target)</code>; on S3/GCS/Azure, a conditional put
+(<code>If-None-Match: *</code>).</li>
+<li><strong>Update <code>HEAD</code></strong> (best effort; it is only a hint that saves readers a few existence checks).</li>
+</ol>
+
+<h3 id="race">When two writers race</h3>
+<figure class="diagram">
+<svg viewBox="0 0 900 330" role="img" aria-label="two writers committing concurrently">
+  <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker></defs>
+  <text x="20" y="30" font-weight="600">DuckDB (writer A)</text>
+  <text x="20" y="190" font-weight="600">Ladybug (writer B)</text>
+  <line x1="170" y1="25" x2="880" y2="25" class="arrow"/>
+  <line x1="170" y1="185" x2="880" y2="185" class="arrow"/>
+  <rect x="380" y="85" width="140" height="44" rx="6" class="box meta"/><text x="450" y="105" text-anchor="middle" font-size="13">snapshots/</text><text x="450" y="121" text-anchor="middle" font-size="13">…07 → …08</text>
+  <g font-size="12.5">
+    <rect x="175" y="10" width="110" height="30" rx="5" class="box"/><text x="230" y="30" text-anchor="middle">base = 7</text>
+    <rect x="295" y="10" width="140" height="30" rx="5" class="box data"/><text x="365" y="30" text-anchor="middle">write files</text>
+    <rect x="445" y="10" width="150" height="30" rx="5" class="box new"/><text x="520" y="30" text-anchor="middle">create 08 ✓ wins</text>
+    <rect x="175" y="170" width="110" height="30" rx="5" class="box"/><text x="230" y="190" text-anchor="middle">base = 7</text>
+    <rect x="295" y="170" width="180" height="30" rx="5" class="box data"/><text x="385" y="190" text-anchor="middle">write files (slower)</text>
+    <rect x="485" y="170" width="150" height="30" rx="5" class="box count"/><text x="560" y="190" text-anchor="middle">create 08 ✗ EEXIST</text>
+    <rect x="645" y="170" width="230" height="30" rx="5" class="box"/><text x="760" y="190" text-anchor="middle">read 08, validate</text>
+  </g>
+  <path d="M520,40 L470,83" class="arrow hot" marker-end="url(#a3)"/>
+  <path d="M560,170 L500,131" class="arrow" stroke-dasharray="4 3" marker-end="url(#a3)"/>
+  <g font-size="12.5">
+    <rect x="470" y="235" width="310" height="34" rx="5" class="box data"/>
+    <text x="482" y="257">disjoint types → rebase manifests, create 09 ✓</text>
+    <rect x="470" y="280" width="310" height="34" rx="5" class="box new"/>
+    <text x="482" y="302">same type / schema → abort: conflict error</text>
+  </g>
+  <path d="M720,200 L640,233" class="arrow" marker-end="url(#a3)"/>
+  <path d="M840,200 C860,240 860,297 782,297" class="arrow" marker-end="url(#a3)"/>
+  <text x="20" y="257" font-size="12" class="muted">No locks, no coordinator:</text>
+  <text x="20" y="275" font-size="12" class="muted">the storage's "create if absent"</text>
+  <text x="20" y="293" font-size="12" class="muted">decides the winner. Data files of the</text>
+  <text x="20" y="311" font-size="12" class="muted">loser are reused on retry.</text>
+</svg>
+<figcaption>Optimistic concurrency. The spec defines conflicts per (type, chunk/part, adj list), e.g. two edge
+inserts into the same part never conflict; the POC validates per type.</figcaption>
+</figure>
+<p>
+A plain <code>rename()</code> of a <code>HEAD</code> pointer would be atomic but <em>unconditional</em>: two writers
+would both "succeed" and one commit would be silently lost. Hence "create <code>n+1</code> only if absent". A
+catalog service (compare-and-swap on a pointer, as Iceberg REST catalogs do) can implement the same
+interface later.
+</p>
+
+<h2 id="read-path">The read path</h2>
+<ol class="steps">
+<li><strong>Find the latest snapshot.</strong> Read <code>HEAD</code> as a hint <code>h</code>, then probe
+<code>h+1</code>, <code>h+2</code>, … until one is missing. A stale <code>HEAD</code> costs one extra check.
+Or pick an older snapshot: time travel is just "load snapshot 4".</li>
+<li><strong>Load the snapshot YAML</strong>: schema copy (ordinary v1 info files) and one manifest per type.</li>
+<li><strong>Plan.</strong> Filter the manifest rows by the chunks/parts and property groups the query needs. The
+result is a list of fragments: files, row ranges and DVs.</li>
+<li><strong>Merge on read</strong>, with the engine's own Parquet reader:
+<ul>
+<li>vertex chunk <code>k</code> = its group files (row-aligned) minus the rows in its DV; a missing group file
+means "all nulls" (that is how adding a property is metadata-only);</li>
+<li>edge part <code>p</code> = the union of its levels, each minus its DV; each level carries its own offsets,
+so a CSR lookup costs one offset lookup per level.</li>
+</ul></li>
+</ol>
+<p>
+When a part has exactly one level and no DV, the fragment is exactly a v1 part. Readers pay for deltas
+only where deltas exist, and compaction brings parts back to that state.
+</p>
+
+<h2 id="operations">Operations in one table</h2>
+<table>
+<tr><th>Operation</th><th>Physical change</th><th>Cost</th></tr>
+<tr><td>insert vertices</td><td>ids from <code>vertex_count</code>; rewrite the last partial chunk, add new chunks</td><td>≤ one chunk + new rows</td></tr>
+<tr><td>update vertex properties</td><td>copy-on-write of the touched (chunk, group) files</td><td>touched chunks × groups</td></tr>
+<tr><td>delete vertices</td><td>new DV per touched chunk; <code>DETACH DELETE</code> also deletes their edges in the same commit</td><td>small</td></tr>
+<tr><td>insert edges</td><td>one new level per touched part, in every adj list</td><td>new rows only</td></tr>
+<tr><td>delete edges</td><td>new DV per touched level, in every adj list (edges matched by value)</td><td>small</td></tr>
+<tr><td>update edge properties</td><td>delete + insert in one commit</td><td>small</td></tr>
+<tr><td>create / drop type, add group</td><td>new schema copy; no data rewritten</td><td>metadata only</td></tr>
+<tr><td>compact</td><td>fold levels + DVs of a part into one level (sorted, full offsets)</td><td>size of the part</td></tr>
+</table>
+
+<h2 id="v1-compat">Compatibility with v1</h2>
+<div class="cols">
+<div class="card"><h4>v1 readers</h4>
+<code>&lt;name&gt;.graph.yml</code> stays a valid v1 graph: the latest <em>archive</em>, i.e. a snapshot without DVs and
+with one level per part, published under v1 file names. v1 readers never open <code>_graphar/</code> and
+never see half a commit. (In the POC the archive is not refreshed yet; see <a href="other.html#left">page 6</a>.)</div>
+<div class="card"><h4>Existing v1 datasets</h4>
+<code>graphar-v2 init &lt;graph.yml&gt;</code> adopts a v1 dataset as snapshot 0 <em>without copying data</em>:
+the manifests simply list the existing v1 files. The POC adopts an LDBC SF0.1 export in about 30 ms.</div>
+<div class="card"><h4>Engines</h4>
+An engine that understands v2 asks libgraphar for a snapshot and a scan plan, reads files with its own
+reader, and commits through libgraphar. Schema stays v1 YAML, so existing type mappings are reused.</div>
+</div>

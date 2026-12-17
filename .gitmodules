@@ -3,7 +3,7 @@
 	url = https://github.com/LadybugDB/ladybug.git
 [submodule "incubator-graphar"]
 	path = incubator-graphar
-	url = https://github.com/apache/incubator-graphar.git
+	url = https://github.com/SemyonSinchenko/GraphAr.git
 [submodule "duckdb-graphar"]
 	path = duckdb-graphar
-	url = git@github.com:SemyonSinchenko/duckdb-graphar.git
+	url = https://github.com/SemyonSinchenko/duckdb-graphar.git

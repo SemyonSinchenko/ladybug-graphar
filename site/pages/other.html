@@ -1,0 +1,97 @@
+<p class="lead">
+Everything that does not fit on the other pages: what was changed in which repository, compatibility,
+where the POC deviates from the spec draft, and what is left before this could become a real proposal.
+</p>
+
+<h2 id="changes">What was changed, where</h2>
+<table>
+<tr><th>Repository (branch)</th><th>Change</th></tr>
+<tr><td rowspan="4">GraphAr fork<br><code>graphar-v2-poc</code></td>
+  <td><code>docs/specification/v2-transactions.md</code>: the spec draft (<a href="spec.html">page 4</a>)</td></tr>
+<tr><td><code>cpp/src/graphar/v2/v2.{h,cc}</code>: new, self-contained module. Datasets, snapshots, transactions,
+  merge-on-read, commit with rebase, compaction, v1 adoption. The v1 API is untouched.</td></tr>
+<tr><td><code>cpp/tools/graphar_v2.cc</code> (CLI <code>graphar-v2</code>) and <code>graphar_v2_smoke.cc</code> (smoke test, includes a scripted conflict)</td></tr>
+<tr><td><code>graph_info.{h,cc}</code>: <code>PathToDirectory</code> made public (duckdb-graphar uses it)</td></tr>
+<tr><td rowspan="3">duckdb-graphar fork<br><code>graphar-v2-poc</code></td>
+  <td><code>src/v2/graphar_v2.cpp</code>: <code>COPY … (FORMAT graphar_v2)</code>, <code>graphar_v2_vertices / _edges / _snapshots / _compact</code></td></tr>
+<tr><td>CMake option <code>DUCKDB_GRAPHAR_SYSTEM_INFO</code> (default OFF): usage events no longer collect user/host details, and libuv/uvw are not needed</td></tr>
+<tr><td>CMake: link GraphAr's bundled mini-yaml and the separate Arrow S3 library of distro Arrow builds (Ubuntu)</td></tr>
+<tr><td rowspan="3">ladybug-graphar<br>(this repository)</td>
+  <td><code>src/graphar_v2_storage.cpp</code>: Ladybug storage extension, <code>ATTACH '&lt;dir&gt;' AS g (DBTYPE graphar)</code></td></tr>
+<tr><td>CMake: builds Ladybug with default symbol visibility so the extension can use internal APIs</td></tr>
+<tr><td><code>poc/</code> (build script, demo, Dockerfile) and <code>site/</code> (this site)</td></tr>
+<tr><td>Ladybug core</td><td>No changes. Uses the writable storage-extension hooks of
+  <a href="https://github.com/LadybugDB/ladybug/pull/1895">LadybugDB/ladybug#1895</a>.</td></tr>
+</table>
+
+<h2 id="compat">Compatibility</h2>
+<table>
+<tr><th>Reader / writer</th><th>On a v1 dataset</th><th>On a v2 dataset</th></tr>
+<tr><td>existing v1 readers (C++, Java, Spark, PySpark, duckdb-graphar v1 functions)</td><td>unchanged</td>
+  <td>read <code>&lt;name&gt;.graph.yml</code> = the latest archive (spec). <em>POC: the archive stays snapshot 0.</em></td></tr>
+<tr><td>existing v1 writers</td><td>unchanged</td><td>must not write into a v2 dataset: they would overwrite files that snapshots reference</td></tr>
+<tr><td>v2 readers / writers</td><td>after <code>graphar-v2 init</code> (no data copied)</td><td>full read/write</td></tr>
+</table>
+<ul>
+<li><strong>Schema</strong> is still the v1 YAML (copied per schema version), so type systems and mappings are unchanged.</li>
+<li><strong>Data files</strong> keep the v1 column conventions: <code>_graphArVertexIndex</code>, <code>_graphArSrcIndex</code>,
+<code>_graphArDstIndex</code>, <code>_graphArOffset</code>.</li>
+<li><strong>Library</strong>: v2 is a separate namespace (<code>graphar::v2</code>); nothing in the v1 API changes behaviour.</li>
+</ul>
+
+<h2 id="deviations">Where the POC deviates from the spec</h2>
+<table>
+<tr><th>Topic</th><th>Spec draft</th><th>POC</th></tr>
+<tr><td>data file names</td><td><code>&lt;v1 name&gt;.&lt;uuid&gt;.&lt;ext&gt;</code></td><td><code>&lt;v1 name&gt;.&lt;16 hex&gt;</code>, no extension; levels in <code>L&lt;16 hex&gt;/</code>; edge DVs in <code>&lt;adj&gt;/_dv/part&lt;p&gt;-L&lt;seq&gt;.&lt;uid&gt;</code></td></tr>
+<tr><td>scan plan</td><td>library returns fragments; engines read files with their own readers</td><td>not exposed yet: both engines call libgraphar's merge-on-read (<code>ReadVertices</code> / <code>ReadEdges</code>) and get Arrow tables</td></tr>
+<tr><td>conflict detection</td><td>per (type, chunk/part, adj list), with the table of the spec</td><td>per type: any overlap of changed types or any schema change → conflict; otherwise rebase</td></tr>
+<tr><td>invariants on rebase</td><td>no live edge with a deleted endpoint; primary-key uniqueness</td><td>not checked across concurrent commits (a rebase can break them); PK uniqueness is not checked at all</td></tr>
+<tr><td>archive (v1 view)</td><td>refreshed after compaction</td><td>not implemented</td></tr>
+<tr><td>compaction</td><td>edge levels; policy per engine</td><td>edge levels only, everything at once on <code>CHECKPOINT</code> / <code>graphar_v2_compact</code></td></tr>
+<tr><td>expiry</td><td><code>expire_snapshots(keep_last, older_than)</code></td><td>not implemented: all files are kept</td></tr>
+<tr><td>snapshot file</td><td>summary as nested maps</td><td>flat <code>summary</code> keys (<code>added_vertices.Person</code>), plus <code>changed_types</code> and <code>schema_changed</code> used for validation (to be added to the spec)</td></tr>
+<tr><td>manifest <code>row_count</code> of offsets</td><td>number of rows</td><td><code>-1</code></td></tr>
+<tr><td>storage</td><td>POSIX and object stores (conditional put)</td><td>local file system (<code>link()</code>) only; Parquet only</td></tr>
+</table>
+
+<h2 id="left">What is left after the POC</h2>
+<h3>Format and libgraphar</h3>
+<ul>
+<li>Scan-plan API (fragments with file paths and DVs) so engines read natively and push filters down.</li>
+<li>Fine-grained conflict validation, endpoint-liveness and primary-key checks during rebase.</li>
+<li>Archive publication (v1 view) and the "relative prefix vs copy" question.</li>
+<li>Snapshot expiry and orphan-file cleanup.</li>
+<li>Commit interface implementations: S3/GCS/Azure conditional puts, a catalog (CAS) variant.</li>
+<li>ORC/CSV chunks, unordered (COO) adjacency lists, list and nested types.</li>
+<li>Crash-consistency and concurrency stress tests; a conformance test suite that every implementation runs.</li>
+</ul>
+<h3>Ladybug</h3>
+<ul>
+<li>Replace the in-memory mock (adapted from Ladybug's storage-extension test) with real scans: lazy loading,
+projection and filter pushdown, a primary-key index.</li>
+<li>Var-length / shortest-path queries and GDS on attached databases (they currently assume Ladybug's own storage).</li>
+<li>Export the needed APIs with <code>LBUG_API</code> instead of building Ladybug with default visibility.</li>
+<li><code>DROP TABLE</code> / <code>ALTER TABLE</code> (rejected today).</li>
+</ul>
+<h3>DuckDB</h3>
+<ul>
+<li>Read through DuckDB's own Parquet reader using the scan plan (filter/projection pushdown, parallel scans).</li>
+<li><code>UPDATE</code> / <code>DELETE</code> on graph data, ideally through an <code>ATTACH</code>ed catalog, as the Iceberg extension does for tables.</li>
+<li>Streaming ingest instead of buffering a whole <code>COPY</code> in memory.</li>
+</ul>
+<h3>Other implementations</h3>
+<p>Java, Spark, Python, Go and Rust are out of scope for the POC. They keep working as v1 readers via the archive.</p>
+
+<h2 id="open">Open questions</h2>
+<p>The spec draft lists them in <a href="spec.html#open-questions">Open questions</a>: manifest format, vertex id
+reuse and renumbering, relative prefixes for archives, value-based edge identity vs a hidden edge id, unordered-only
+edge types, the cost of small vertex inserts, and expiry vs long-running readers.</p>
+
+<h2 id="links">References</h2>
+<ul>
+<li><a href="https://github.com/apache/incubator-graphar/issues/1019">apache/incubator-graphar#1019</a>: versioned datasets over copy-on-write chunks</li>
+<li><a href="https://arxiv.org/abs/2411.06392">LSMGraph</a>: a dynamic graph storage system with multi-level CSR</li>
+<li><a href="https://iceberg.apache.org/spec/">Apache Iceberg table spec</a> · <a href="https://github.com/delta-io/delta/blob/master/PROTOCOL.md">Delta Lake protocol</a></li>
+<li><a href="https://github.com/LadybugDB/ladybug/pull/1895">LadybugDB/ladybug#1895</a>: writable storage extensions</li>
+<li><a href="https://github.com/lithium-tech/duckdb-graphar">duckdb-graphar</a></li>
+</ul>

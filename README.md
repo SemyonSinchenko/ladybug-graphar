@@ -25,7 +25,8 @@ ordered (CSR/CSC) adjacency lists only.
 [poc/README.md](poc/README.md): one GraphAr v2 dataset (snapshots, deletion vectors,
 copy-on-write) written by DuckDB and read/updated by Ladybug through
 `ATTACH '<dir>' AS g (DBTYPE graphar)`. Build with `poc/build.sh`, run `poc/demo.sh`,
-or use `poc/Dockerfile`.
+or use `poc/Dockerfile`. A static site that explains v1 vs v2, the spec and the POC lives in
+`site/` (`pip install markdown && python site/build.py`, published by `.github/workflows/pages.yml`).
 
 ## Usage
 

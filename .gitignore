@@ -10,3 +10,6 @@ build-fedora/
 
 # ignored files
 GRAPHAR_PATCHES.md
+
+# static site output
+site/_site/

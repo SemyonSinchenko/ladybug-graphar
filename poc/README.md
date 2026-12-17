@@ -13,7 +13,8 @@ Only the happy path is covered. See [Shortcuts and known gaps](#shortcuts-and-kn
 ## Quick start
 
 ```bash
-git clone --recursive -b <branch> <this repo> ladybug-graphar && cd ladybug-graphar
+git clone --recursive -b graphar-extension https://github.com/SemyonSinchenko/ladybug-graphar.git
+cd ladybug-graphar
 
 # a) Docker (Ubuntu 26.04 base, ~10-20 min build)
 docker build -f poc/Dockerfile -t graphar-v2-poc .
